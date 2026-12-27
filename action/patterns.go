@@ -18,6 +18,10 @@ func suggestion(p prompt, sample string) string {
 		return fmt.Sprintf("For attempts like %q, agree on a reproducible pass condition. If it fails again, compare the failures before another attempt.", sample)
 	}
 	switch p.text {
+	case "커밋 푸시":
+		return "Agree on a handoff checklist: verify the requested changes and confirm the target branch and authorization before pushing. Past requests are not standing permission."
+	case "그렇게 해", "진행", "작업해":
+		return "Check the previous reply. Was the developer choosing between options, authorizing a risky change, or simply repeating an existing instruction?"
 	case "run tests first", "always run tests first":
 		return "Proposed rule for review: run the project tests before starting changes and record any pre-existing failures."
 	case "run tests before finishing", "always run tests before finishing":
@@ -134,6 +138,9 @@ var (
 	koreanInstead  = regexp.MustCompile(`^([\w.-]+) *(?:말고|대신) +([\w.-]+)(?:을|를)? *(?:써|쓰세요|사용해|사용하세요)(?: *(?:줘|주세요))?$`)
 )
 
+// Match entire handoff requests, not restrictions, branch names or extra steps.
+var pushRequest = regexp.MustCompile(`(?i)^(?:(?:작업한 ?거|작업 후|수정 후|해결 후) *)?(?:커밋 *(?:후|하고|및)? *)?푸시(?:해 ?(?:줘|주세요))?$|^commit (?:and |& )?push$`)
+
 func classify(text string) prompt {
 	s := strings.Join(strings.Fields(text), " ")
 	s = strings.TrimRight(s, " !?。！？")
@@ -163,6 +170,9 @@ func classify(text string) prompt {
 	}
 	if correctionCue.MatchString(s) {
 		kind = correction
+	}
+	if pushRequest.MatchString(s) && s != "푸시" {
+		return prompt{kind, "커밋 푸시"}
 	}
 	if m := englishTests.FindStringSubmatch(s); m != nil {
 		order := ""

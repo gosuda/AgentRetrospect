@@ -30,6 +30,7 @@ const help = `retrospect: local, cross-agent workflow reviews
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
   review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID] [--coach PROGRAM]
+  context --project ID --pattern ID [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
   history --project ID                list saved review decisions as JSON
@@ -99,7 +100,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "report", "review", "history", "brief", "show", "clear-reviews", "delete":
+	case "report", "review", "context", "history", "brief", "show", "clear-reviews", "delete":
 		return projectCommand(ctx, db, command, args, in, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
@@ -122,15 +123,23 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&source, "source", "", "source name")
 		flags.StringVar(&session, "session", "", "session ID")
 	}
-	if command == "report" || command == "review" {
+	var limit int
+	if command == "report" || command == "review" || command == "context" {
 		date("from", &opts.From)
 		date("until", &opts.Until)
-		flags.IntVar(&opts.Min, "min", 2, "minimum occurrences")
-		if command == "report" {
+		if command != "context" {
+			flags.IntVar(&opts.Min, "min", 2, "minimum occurrences")
+		}
+		switch command {
+		case "context":
+			opts.Min = 1
+			flags.IntVar(&limit, "limit", 6, "maximum contextual examples (1-50)")
+			flags.StringVar(&pattern, "pattern", "", "report pattern ID (required)")
+		case "report":
 			date("compare-from", &opts.CompareFrom)
 			date("compare-until", &opts.CompareUntil)
 			flags.StringVar(&opts.Format, "format", "markdown", "markdown or json")
-		} else {
+		case "review":
 			flags.StringVar(&coach, "coach", "", "trusted external dialogue program; receives review evidence")
 			flags.StringVar(&pattern, "pattern", "", "discuss only this report pattern ID")
 		}
@@ -180,6 +189,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	events, err := db.Events(opts.Project)
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
 		return err
+	}
+	if command == "context" {
+		packet, err := action.Context(events, opts, pattern, limit)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(packet)
 	}
 	if command == "review" {
 		history, err := db.History(opts.Project)

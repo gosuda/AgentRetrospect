@@ -82,6 +82,15 @@ Dates are UTC; `--from` is inclusive and `--until` exclusive. Markdown links poi
 
 ## Coordinate agents with the skill
 
+The installed skill lets your **current agent** interpret evidence in conversation. No second model or API key is needed. Ask it to review one project, check whether repeated approvals were necessary, and propose a small change before saving anything. Only share local excerpts with a hosted agent if you consent.
+
+```sh
+retrospect report --project app --format json
+retrospect context --project app --pattern PATTERN_ID --limit 6
+```
+
+Use an ID from `patterns[].id`. The context packet samples recent examples across sources, with the previous visible reply, the request and the last visible reply to it. It respects `--from` and `--until`. Excerpts are shortened; missing context is unknown. A sample is not a frequency estimate. The agent checks competing explanations and reports related wording separately from tracked counts. Use `review` to confirm a plan, `brief` to hand it off, and fresh examples to check whether behavior actually changed. Prior push requests never authorize future pushes.
+
 Read the [portable skill](skill/agent-retrospect/SKILL.md), print it with `retrospect skill`, or install it into a skills directory supported by the host:
 
 ```sh
