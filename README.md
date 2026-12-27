@@ -1,0 +1,135 @@
+# AgentRetrospect
+
+A local Go CLI for improving how you work with coding agents. Collect visible conversations, inspect recurring corrections and retries, and decide with the developer what to try next. Bring the approved experiment to another agent, then revisit it after new work.
+
+The default workflow needs **no API key, model, server or agent plugin**. It never changes project instructions. Native readers support **Antigravity CLI (`agy`), Oh My Pi (`omp`), Codex and OpenCode**. Any other agent can send [v1 JSONL](#v1-event-protocol).
+
+## Start with a sample
+
+With Go 1.25 or newer, run from the repository root:
+
+```sh
+go install ./cmd/retrospect
+retrospect enable demo
+retrospect import --source demo examples/demo.jsonl
+retrospect report --project sample
+retrospect review --project sample
+retrospect brief --project sample
+```
+
+Put your Go bin directory on `PATH`, or use `go run ./cmd/retrospect` instead of `retrospect`. To install without a checkout: `go install github.com/gosuda/AgentRetrospect/cmd/retrospect@latest`.
+
+The [sample](examples/demo.jsonl) contains two corrections about the package manager. In `review`, explain the problem, choose `try`, enter a plan such as “Check the lockfile before installing dependencies; no more package-manager corrections this week” and confirm `yes`. Run `brief` to see what a second agent would receive. Re-importing the sample does **not** create new work or prove that the experiment succeeded.
+
+## Collect selected conversations
+
+All sources start disabled. `enable` grants permission; it does not scan your machine. Each import reads the file you name or a finite stream on stdin. Use a stable `--project` ID to connect agents and worktrees intentionally. Otherwise the exact event `project_id`, then `workspace`, is used. Paths, aliases and repositories are not automatically merged.
+
+```sh
+retrospect enable agy
+retrospect enable omp
+retrospect enable codex
+retrospect enable opencode
+```
+
+| Source | Input and example | If collection fails or is empty |
+| --- | --- | --- |
+| `agy` | `retrospect import --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"` | Use the actual conversation UUID and keep the native `<uuid>/.system_generated/logs/` path. `transcript.jsonl` is also accepted; prefer the full file. Steps omit workspace, so specify `--project`. Only completed explicit requests in `<USER_REQUEST>` and corresponding model replies are imported. Do not assign every conversation under `brain` to one project. |
+| `omp` | `retrospect import --source omp --project app "$HOME/.omp/agent/sessions/<encoded-cwd>/<session>.jsonl"` | Use the original session JSONL, not HTML export. Check your profile or `PI_CODING_AGENT_DIR`. Headers, optional title slots, parent-linked messages and `forkedAt` are recognized. Synthetic prompts, tool results and non-text blocks are not conversation text. |
+| `codex` | `retrospect import --source codex --project app /path/to/rollout.jsonl` | Choose an uncompressed local session under `$CODEX_HOME/sessions` (usually `~/.codex/sessions`). Start at `session_meta`, not a tail fragment or `history.jsonl`. The rollout format is version-dependent; use the v1 protocol for unsupported versions. |
+| `opencode` | `opencode session export SESSION_ID \| retrospect import --source opencode --project app` | Use `opencode session list` to find the session. Older versions use `opencode export SESSION_ID`. Feed one complete JSON export, not a database or streaming run log. Re-export to collect later turns. |
+| Any other agent | `retrospect enable my-agent`, then `retrospect import --source my-agent --project app events.jsonl` | Check `schema_version`, source spelling, IDs and timestamps. Use `--format jsonl` to send canonical events even under a built-in source name. |
+
+**Incremental collection:** `watch` runs outside the coding agent. It polls explicit paths or quoted file globs (5 seconds by default), reading complete snapshots when size or modification time changes. It retries incomplete snapshots; Ctrl+C stops it. Quote globs so new matching files are discovered. Use absolute paths; the program does not expand `~` itself.
+
+```sh
+retrospect watch --source omp --project app --interval 10s "$HOME/.omp/agent/sessions/<encoded-cwd>/*.jsonl"
+retrospect watch --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"
+```
+
+A fresh watcher replays the selected files safely. For exporters that rewrite a file without changing size or mtime, use `import` explicitly. Snapshots are append-oriented, not a mirror of source edits or deletions. Do not mix two export representations of the same session. Forks with identifiable copied prefixes can be filtered; missing provenance can still cause duplicate history.
+
+**Optional one-shot hooks:** `collect` takes the same arguments as `import`, emits no application output, and exits successfully on collection errors or a two-second timeout. Invoke it asynchronously with a completed file or finite stdin. It may drop data; use `import` for diagnostics or recovery. Prefer `watch` to avoid coupling agent execution to hooks.
+
+```sh
+retrospect status
+retrospect disable agy
+retrospect disable omp
+retrospect disable codex
+retrospect disable opencode
+retrospect disable my-agent
+```
+
+Disabling a source blocks future ingestion and stops its watcher at the next poll. It does not erase prior records. Check the same `RETROSPECT_HOME` and source in `status` if a collector and the CLI disagree. If the database is busy, finish the competing operation and replay the snapshot.
+
+## Evaluate, discuss, decide
+
+```sh
+retrospect report --project app --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
+retrospect report --project app --format json --min 1
+retrospect show --project app --source omp --session SESSION_ID --turn TURN_ID
+retrospect review --project app
+retrospect history --project app
+```
+
+Dates are UTC; `--from` is inclusive and `--until` exclusive. Markdown links point to evidence in the report; `show` returns the sanitized original turn as JSONL. JSON reports include stable project-scoped pattern IDs. By default a pattern needs two occurrences in either window. English and Korean request frames handle common wording variants; other languages benefit from text normalization. A retry chain is local to a source and session and includes the initial attempt. Categories can overlap. These are candidates, not proof of waste or failure.
+
+1. **Discuss.** `review` shows evidence, asks why the pattern arose and what would be preferable. Use `/skip` to defer or `/quit` to stop without saving the current discussion. Mark intentional repetition `normal`, or `try` one reversible change with a success criterion. Only an explicit `yes` saves the decision.
+2. **Apply deliberately.** `brief --project app` lists only active experiments and retained plans, without private rationale or conversation excerpts. The developer or an authorized agent applies the agreed change. No rule file is edited for you.
+3. **Revisit.** After collecting new prompts, run `review` again. It compares occurrences and total project prompts before and after the decision, even if the pattern disappears. No new prompts means no verdict. Discuss side effects, then `keep`, `revise` or `stop`. The decision time is the measurement boundary, not proof of deployment. Use `review --project app --pattern ID` to focus on one result, revisit a retained plan or withdraw a plan before any new prompts arrive.
+
+**Optional conversational coach:** `retrospect review --project app --coach /path/to/trusted-program` enables `/ask QUESTION` at the discussion prompt. The executable receives a single JSON object on stdin (`task`, `current`, `previous`, `examples`, `chat`, `question`) and returns plain text on stdout. Use a local program or an operator-managed wrapper with no tool permissions. Timeout: 60 seconds; reply limit: 64 KiB. No shell is used. Only `/ask` invokes it. It runs with your privileges and may send data outside your machine; never enable an untrusted program. Answers are advisory, not decisions.
+
+## Coordinate agents with the skill
+
+Read the [portable skill](skill/agent-retrospect/SKILL.md), print it with `retrospect skill`, or install it into a skills directory supported by the host:
+
+```sh
+retrospect skill --install "$HOME/.agents/skills"
+```
+
+This creates `agent-retrospect/SKILL.md` and refuses to overwrite an existing file. The skill describes how to prepare a scoped handoff, direct workers through the host's normal delegation interface, check results, record actual visible outcomes, and ask the developer before saving a change. It grants no permissions. Without skill discovery, paste the printed instructions into the host. Keep the same project ID and share only relevant `brief` entries.
+
+## v1 event protocol
+
+Send UTF-8 JSON objects, one per line. Use a JSON encoder, not shell interpolation of transcript text. One stream belongs to one enabled source.
+
+```json
+{"schema_version":1,"source":"my-agent","project_id":"app","workspace":"/work/app","session_id":"s7","turn_id":"t3","event_id":"a7","timestamp":"2026-01-12T10:00:00Z","type":"assistant_message","content":"The focused tests passed.","provider":"local","model":"example","usage":{"kind":"measured","tokens":207}}
+```
+
+- `schema_version` is `1`. `source` is a lowercase name (`a-z`, digits, `.`, `_`, `-`, starts alphanumeric, up to 64 characters), independent of optional `provider` and `model`. Use `project_id`, `workspace` or `--project`. Only map files belonging to the same project together.
+- Supply the original RFC 3339 `timestamp`, `session_id`, `turn_id` and stable `event_id`. The tuple `(project_id, source, session_id, event_id)` identifies one item. Replayed sanitized items are ignored; conflicting reuse rejects the input atomically. Repeated identical prompts at distinct IDs remain separate evidence.
+- `user_message` and `assistant_message` require visible `content`. A `usage` event requires `usage` and no content. Tool output, hidden reasoning and arbitrary extra fields are not part of the contract.
+- Attach nonnegative incremental `tokens` to an assistant message **or** send a separate usage event for that increment. Do not send cumulative counters or double-report the same call. `kind` is `measured` or `estimated`. Omit `usage` when unavailable. Totals are separate, unknown is not zero, and a turn may have both kinds. Accounting uses the first assistant reply time, or the first usage record if there is no visible reply.
+
+## Data controls
+
+`RETROSPECT_HOME` selects the local data directory; otherwise the CLI uses `AgentRetrospect` under Go's `os.UserConfigDir()`. Keep it private and outside Git working trees. `status` prints the resolved Pebble path. Keys are JSON arrays such as `["event","app","omp","session","entry"]`; values are JSON records or counts. Each input commits as one synced batch. No credentials or cloud account are required.
+
+```sh
+retrospect exclude app
+retrospect include app
+retrospect delete --project app --source omp --session SESSION_ID
+retrospect clear-reviews --project app
+```
+
+Exclusions match exact project IDs and workspace strings before and after project mapping. They stop new imports, not access to existing records. Deleting a session removes its events and leaves an ID marker to block replay. Decision history is independent; `clear-reviews` removes the project's saved plans and rationale. Neither operation modifies source files or exported reports. Logical deletion is not forensic erasure of old storage pages, logs or backups.
+
+Known credential formats and common secret assignments are masked before persistence. Sensitive identifiers are rejected rather than merged. Redaction is best-effort, **not encryption**: exclude sensitive projects, inspect reports before sharing, and use OS permissions and disk encryption. No raw tool output is collected by the native readers; a third-party producer must select visible text correctly.
+
+## Development
+
+- `action/`: event validation, privacy, pattern detection, reports and review dialogue.
+- `adapter/`: file readers and the generic v1 decoder. A new agent that can write v1 JSONL requires no code changes.
+- `store/`: Pebble JSON KV, source policy and review history.
+- `skill/`: portable playbook and approved plan handoffs.
+- `cmd/retrospect/`: CLI and snapshot polling.
+
+```sh
+go vet ./...
+go test ./...
+go build ./cmd/retrospect
+```
+
+[MIT license](LICENSE)

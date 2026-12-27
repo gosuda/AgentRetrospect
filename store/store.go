@@ -1,0 +1,265 @@
+package store
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/gosuda/AgentRetrospect/action"
+)
+
+var ErrDisabled = errors.New("source disabled; run retrospect enable SOURCE first")
+var ErrNoEvents = errors.New("no matching events; see retrospect status")
+
+// Policy is read once per snapshot, including within the atomic write batch.
+type policy struct {
+	Enabled  map[string]bool `json:"enabled"`
+	Excluded map[string]bool `json:"excluded"`
+}
+
+func settings(r pebble.Reader) (policy, error) {
+	p := policy{map[string]bool{}, map[string]bool{}}
+	_, err := get(r, key("policy"), &p)
+	return p, err
+}
+
+func (s Store) Configure(command, name string) error {
+	return s.update(func(b *pebble.Batch) error {
+		p, err := settings(b)
+		if err != nil {
+			return err
+		}
+		switch command {
+		case "enable", "disable":
+			if !action.ValidSource(name) {
+				return errors.New("invalid source name")
+			}
+			if command == "enable" {
+				p.Enabled[name] = true
+			} else {
+				delete(p.Enabled, name)
+			}
+		case "exclude", "include":
+			if !action.ValidID(name) {
+				return errors.New("invalid project ID")
+			}
+			if command == "exclude" {
+				p.Excluded[name] = true
+			} else {
+				delete(p.Excluded, name)
+			}
+		default:
+			return errors.New("unknown setting")
+		}
+		return put(b, key("policy"), p)
+	})
+}
+
+func (s Store) Enabled(source string) error {
+	return s.view(func(db *pebble.DB) error {
+		p, err := settings(db)
+		if err != nil {
+			return err
+		}
+		if !p.Enabled[source] {
+			return ErrDisabled
+		}
+		return nil
+	})
+}
+
+type Counts struct{ Added, Duplicate, Skipped int }
+
+type record struct {
+	Sequence int `json:"sequence"`
+	action.Event
+}
+
+type Session struct {
+	Project string `json:"project_id"`
+	Source  string `json:"source"`
+	ID      string `json:"session_id"`
+	Events  int    `json:"events"`
+}
+
+// Import commits an entire input or nothing. Zero-count sessions are deletion
+// markers: watching an unchanged source must not silently restore them.
+func (s Store) Import(source, project string, items []action.Event) (Counts, error) {
+	var counts Counts
+	err := s.update(func(b *pebble.Batch) error {
+		p, err := settings(b)
+		if err != nil {
+			return err
+		}
+		if !p.Enabled[source] {
+			return ErrDisabled
+		}
+		var total int
+		var session []byte
+		var lastProject, lastID string
+		flush := func() error {
+			if session == nil {
+				return nil
+			}
+			return put(b, session, total)
+		}
+		for i, e := range items {
+			if p.Excluded[project] || p.Excluded[e.Project] || p.Excluded[e.Workspace] {
+				counts.Skipped++
+				continue
+			}
+			if err := e.Prepare(source, project); err != nil {
+				return fmt.Errorf("item %d: %w", i+1, err)
+			}
+			if e.Project != lastProject || e.Session != lastID {
+				if err := flush(); err != nil {
+					return err
+				}
+				lastProject, lastID = e.Project, e.Session
+				session = nil
+				total = 0
+				k := key("session", e.Project, source, e.Session)
+				found, err := get(b, k, &total)
+				if err != nil {
+					return err
+				}
+				if found && total == 0 {
+					total = -1
+				}
+			}
+			if total < 0 {
+				counts.Skipped++
+				continue
+			}
+			id := key("event", e.Project, source, e.Session, e.ID)
+			var prev record
+			found, err := get(b, id, &prev)
+			if err != nil {
+				return err
+			}
+			if found {
+				if !sameEvent(prev.Event, e) {
+					return fmt.Errorf("item %d: event ID reused with different data", i+1)
+				}
+				counts.Duplicate++
+				continue
+			}
+			if session == nil {
+				session = key("session", e.Project, source, e.Session)
+			}
+			total++
+			if err := put(b, id, record{total, e}); err != nil {
+				return err
+			}
+			counts.Added++
+		}
+		return flush()
+	})
+	if err != nil {
+		return Counts{}, err
+	}
+	return counts, nil
+}
+
+func sameEvent(a, b action.Event) bool {
+	if a.Usage != nil && b.Usage != nil && *a.Usage == *b.Usage {
+		a.Usage = b.Usage
+	}
+	return a == b
+}
+
+func (s Store) Delete(project, source, session string) error {
+	return s.update(func(b *pebble.Batch) error {
+		k := key("session", project, source, session)
+		var n int
+		_, err := get(b, k, &n)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("unknown session")
+		}
+		span := bounds("event", project, source, session)
+		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
+			return err
+		}
+		return put(b, k, 0)
+	})
+}
+
+type Status struct {
+	Path     string    `json:"database"`
+	Enabled  []string  `json:"enabled"`
+	Excluded []string  `json:"excluded"`
+	Sessions []Session `json:"sessions"`
+}
+
+func (s Store) Status() (Status, error) {
+	out := Status{Path: s.path, Enabled: []string{}, Excluded: []string{}, Sessions: []Session{}}
+	err := s.view(func(db *pebble.DB) error {
+		p, err := settings(db)
+		if err != nil {
+			return err
+		}
+		for k := range p.Enabled {
+			out.Enabled = append(out.Enabled, k)
+		}
+		for k := range p.Excluded {
+			out.Excluded = append(out.Excluded, k)
+		}
+		slices.Sort(out.Enabled)
+		slices.Sort(out.Excluded)
+		return scan(db, []string{"session"}, func(k, v []byte) error {
+			var parts []string
+			var n int
+			if json.Unmarshal(k, &parts) != nil || len(parts) != 4 || json.Unmarshal(v, &n) != nil {
+				return errors.New("invalid session index")
+			}
+			if n > 0 {
+				out.Sessions = append(out.Sessions, Session{parts[1], parts[2], parts[3], n})
+			}
+			return nil
+		})
+	})
+	return out, err
+}
+
+func (s Store) Events(project string) ([]action.Event, error) {
+	return s.events([]string{"event", project}, "")
+}
+func (s Store) SessionEvents(project, source, session, turn string) ([]action.Event, error) {
+	return s.events([]string{"event", project, source, session}, turn)
+}
+
+func (s Store) events(prefix []string, turn string) ([]action.Event, error) {
+	var rows []record
+	err := s.view(func(db *pebble.DB) error {
+		return scan(db, prefix, func(_, v []byte) error {
+			var row record
+			if json.Unmarshal(v, &row) != nil {
+				return errors.New("invalid stored event")
+			}
+			if turn == "" || row.Turn == turn {
+				rows = append(rows, row)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrNoEvents
+	}
+	slices.SortFunc(rows, func(a, b record) int {
+		return cmp.Or(a.Time.Compare(b.Time), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Session, b.Session), cmp.Compare(a.Sequence, b.Sequence))
+	})
+	out := make([]action.Event, len(rows))
+	for i := range rows {
+		out[i] = rows[i].Event
+	}
+	return out, nil
+}

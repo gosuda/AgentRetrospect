@@ -1,0 +1,4 @@
+{"schema_version":1,"source":"demo","project_id":"sample","session_id":"setup","turn_id":"t1","event_id":"u1","timestamp":"2026-01-03T10:00:00Z","type":"user_message","content":"No, use pnpm, not npm."}
+{"schema_version":1,"source":"demo","project_id":"sample","session_id":"setup","turn_id":"t1","event_id":"a1","timestamp":"2026-01-03T10:01:00Z","type":"assistant_message","content":"I used pnpm and checked the lockfile.","usage":{"kind":"measured","tokens":203}}
+{"schema_version":1,"source":"demo","project_id":"sample","session_id":"lint","turn_id":"t2","event_id":"u2","timestamp":"2026-01-10T10:00:00Z","type":"user_message","content":"Use pnpm instead of npm."}
+{"schema_version":1,"source":"demo","project_id":"sample","session_id":"lint","turn_id":"t2","event_id":"a2","timestamp":"2026-01-10T10:01:00Z","type":"assistant_message","content":"I reran lint with pnpm."}
