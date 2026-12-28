@@ -197,6 +197,15 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	if opts.Min < 1 || (!opts.Until.IsZero() && !opts.From.Before(opts.Until)) || opts.CompareFrom.IsZero() != opts.CompareUntil.IsZero() || (!opts.CompareFrom.IsZero() && !opts.CompareFrom.Before(opts.CompareUntil)) {
 		return errors.New("use positive --min and increasing date ranges; supply both comparison dates")
 	}
+	if command == "report" {
+		report, err := action.AnalyzeStream(func(visit func(action.Event) error) error {
+			return db.ScanEvents(opts.Project, time.Time{}, time.Time{}, visit)
+		}, opts)
+		if err != nil {
+			return err
+		}
+		return report.Write(out, opts.Format)
+	}
 	events, err := db.Events(opts.Project)
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
 		return err
@@ -215,5 +224,5 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		}
 		return action.Review(ctx, events, history, action.ReviewOptions{ReportOptions: opts, Coach: coach, Pattern: pattern, Save: db.SaveDecision}, in, out)
 	}
-	return action.WriteReport(out, events, opts)
+	return errors.New("unknown project command")
 }

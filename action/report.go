@@ -57,59 +57,74 @@ type turnID struct {
 	turn string
 }
 type turn struct {
-	first               *Event
-	measured, estimated bool
+	first               time.Time
+	replied             bool
+	measured, estimated *tokens
+	invalid             error
 }
 
-// A turn may have several visible replies and several distinct usage increments.
-// Bucket the whole turn at its first reply, or first usage record if it has no reply.
-func (r *Report) countUsage(events []Event, turns map[turnID]*turn) error {
-	for i := range events {
-		e := &events[i]
-		if e.Project != r.Project || e.Usage == nil {
-			continue
-		}
-		t := turns[idOf(e)]
-		for _, w := range []*window{&r.Current, r.Comparison} {
-			if !w.contains(t.first.Time) {
-				continue
-			}
-			var total **tokens
-			var seen bool
-			switch e.Usage.Kind {
-			case "measured":
-				total, seen = &w.Usage.Measured, t.measured
-			case "estimated":
-				total, seen = &w.Usage.Estimated, t.estimated
-			default:
-				return errors.New("invalid usage kind")
-			}
-			if *total == nil {
-				*total = &tokens{}
-			}
-			if !seen {
-				(*total).Turns++
-			}
-			n := e.Usage.Tokens
-			if n < 0 || n > math.MaxInt64-(*total).Tokens {
-				return errors.New("token total out of range")
-			}
-			(*total).Tokens += n
-		}
-		if e.Usage.Kind == "measured" {
-			t.measured = true
-		} else {
-			t.estimated = true
-		}
+func (t *turn) observe(e Event) {
+	if t.first.IsZero() || (!t.replied && e.Type == Assistant) {
+		t.first = e.Time
 	}
+	t.replied = t.replied || e.Type == Assistant
+	if e.Usage == nil {
+		return
+	}
+	var bucket **tokens
+	switch e.Usage.Kind {
+	case "measured":
+		bucket = &t.measured
+	case "estimated":
+		bucket = &t.estimated
+	default:
+		t.invalid = errors.New("invalid usage kind")
+		return
+	}
+	if *bucket == nil {
+		*bucket = &tokens{Turns: 1}
+	}
+	if err := (*bucket).add(e.Usage.Tokens); err != nil {
+		t.invalid = err
+	}
+}
+func (t *tokens) add(n int64) error {
+	if n < 0 || n > math.MaxInt64-t.Tokens {
+		return errors.New("token total out of range")
+	}
+	t.Tokens += n
+	return nil
+}
+func mergeTokens(dst **tokens, src *tokens) error {
+	if src == nil {
+		return nil
+	}
+	if *dst == nil {
+		*dst = &tokens{}
+	}
+	(*dst).Turns++
+	return (*dst).add(src.Tokens)
+}
+
+// A later visible reply can move a usage-only turn into another window.
+func (r *Report) countUsage(turns map[turnID]*turn) error {
 	for _, t := range turns {
 		for _, w := range []*window{&r.Current, r.Comparison} {
-			if !w.contains(t.first.Time) {
+			if !w.contains(t.first) {
 				continue
 			}
+			if t.invalid != nil {
+				return t.invalid
+			}
 			w.Usage.Turns++
-			if !t.measured && !t.estimated {
+			if t.measured == nil && t.estimated == nil {
 				w.Usage.UnknownTurns++
+			}
+			if err := mergeTokens(&w.Usage.Measured, t.measured); err != nil {
+				return err
+			}
+			if err := mergeTokens(&w.Usage.Estimated, t.estimated); err != nil {
+				return err
 			}
 		}
 	}
@@ -199,6 +214,18 @@ func (r *Report) addPattern(g *group) {
 // a zero bound is open, and a nonzero CompareFrom enables comparison. A pattern
 // qualifies if it reaches Min (default 2) in either window independently.
 func Analyze(events []Event, opts ReportOptions) (Report, error) {
+	return AnalyzeStream(func(yield func(Event) error) error {
+		for _, e := range events {
+			if err := yield(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, opts)
+}
+
+// AnalyzeStream consumes ordered events once without retaining reply bodies.
+func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Report, error) {
 	if strings.TrimSpace(opts.Project) == "" {
 		return Report{}, errors.New("report requires one project")
 	}
@@ -222,19 +249,17 @@ func Analyze(events []Event, opts ReportOptions) (Report, error) {
 	}
 	turns := make(map[turnID]*turn)
 	d := newDetector()
-	for i := range events {
-		e := &events[i]
+	err := scan(func(event Event) error {
+		e := &event
 		if e.Project != opts.Project {
-			continue
+			return nil
 		}
 		if e.Type == Assistant || e.Type == UsageOnly || e.Usage != nil {
 			id := idOf(e)
-			t := turns[id]
-			if t == nil {
-				turns[id] = &turn{first: e}
-			} else if e.Type == Assistant && t.first.Type != Assistant {
-				t.first = e
+			if turns[id] == nil {
+				turns[id] = &turn{}
 			}
+			turns[id].observe(event)
 		}
 		var in windows
 		if r.Current.contains(e.Time) {
@@ -244,8 +269,12 @@ func Analyze(events []Event, opts ReportOptions) (Report, error) {
 			in |= inComparison
 		}
 		d.observe(e, in)
+		return nil
+	})
+	if err != nil {
+		return Report{}, err
 	}
-	if err := r.countUsage(events, turns); err != nil {
+	if err := r.countUsage(turns); err != nil {
 		return Report{}, err
 	}
 	for _, g := range d.groups {
@@ -267,14 +296,18 @@ func Analyze(events []Event, opts ReportOptions) (Report, error) {
 
 // WriteReport renders an analysis as Markdown (the default) or JSON.
 func WriteReport(w io.Writer, events []Event, opts ReportOptions) error {
-	if opts.Format != "" && opts.Format != "markdown" && opts.Format != "json" {
-		return errors.New("invalid report format")
-	}
 	r, err := Analyze(events, opts)
 	if err != nil {
 		return err
 	}
-	if opts.Format == "json" {
+	return r.Write(w, opts.Format)
+}
+
+func (r Report) Write(w io.Writer, format string) error {
+	if format != "" && format != "markdown" && format != "json" {
+		return errors.New("invalid report format")
+	}
+	if format == "json" {
 		return json.NewEncoder(w).Encode(r)
 	}
 	return r.markdown(w)

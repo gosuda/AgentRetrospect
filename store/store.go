@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/gosuda/AgentRetrospect/action"
@@ -151,7 +152,11 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 				session = key("session", e.Project, source, e.Session)
 			}
 			total++
-			if err := put(b, id, record{total, e}); err != nil {
+			row := record{total, e}
+			if err := b.Set(timelineKey(row), id, nil); err != nil {
+				return err
+			}
+			if err := put(b, id, row); err != nil {
 				return err
 			}
 			counts.Added++
@@ -181,6 +186,15 @@ func (s Store) Delete(project, source, session string) error {
 		}
 		if n == 0 {
 			return errors.New("unknown session")
+		}
+		if err := scan(b, []string{"event", project, source, session}, func(_, v []byte) error {
+			var row record
+			if json.Unmarshal(v, &row) != nil {
+				return errors.New("invalid stored event")
+			}
+			return b.Delete(timelineKey(row), nil)
+		}); err != nil {
+			return err
 		}
 		span := bounds("event", project, source, session)
 		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
@@ -228,7 +242,9 @@ func (s Store) Status() (Status, error) {
 }
 
 func (s Store) Events(project string) ([]action.Event, error) {
-	return s.events([]string{"event", project}, "")
+	var events []action.Event
+	err := s.ScanEvents(project, time.Time{}, time.Time{}, func(e action.Event) error { events = append(events, e); return nil })
+	return events, err
 }
 func (s Store) SessionEvents(project, source, session, turn string) ([]action.Event, error) {
 	return s.events([]string{"event", project, source, session}, turn)

@@ -98,7 +98,8 @@ func TestWatchRetriesPartialSnapshotAndStopsOnDisable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := collector{db: db, source: "custom", format: "auto", out: io.Discard}
+	var output bytes.Buffer
+	c := collector{db: db, source: "custom", format: "auto", out: &output}
 	seen := map[string]stamp{}
 	path := filepath.Join(t.TempDir(), "custom.jsonl")
 	poll := func() error { return c.scan([]string{path}, seen, io.Discard) }
@@ -121,6 +122,17 @@ func TestWatchRetriesPartialSnapshotAndStopsOnDisable(t *testing.T) {
 		if err != nil || len(rows) != []int{1, 1, 2}[i] {
 			t.Fatalf("poll %d: %+v %v", i, rows, err)
 		}
+	}
+	if strings.Contains(output.String(), "duplicate=1") {
+		t.Fatal("replayed committed prefix", output.String())
+	}
+	replacement := strings.Replace(first, "Run tests", "Changed original request", 1) + "\n" + second
+	if err := os.WriteFile(path, []byte(replacement), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var diagnostics bytes.Buffer
+	if err := c.scan([]string{path}, seen, &diagnostics); err != nil || !strings.Contains(diagnostics.String(), "event ID reused") {
+		t.Fatal("rewrite missed", err, diagnostics.String())
 	}
 	if err := db.Configure("disable", c.source); err != nil {
 		t.Fatal(err)
