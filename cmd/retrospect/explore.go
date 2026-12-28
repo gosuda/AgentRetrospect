@@ -205,6 +205,20 @@ type exchange struct {
 	Next     *action.Event `json:"next_request,omitempty"`
 }
 
+// After reply-only turns, link the next request to all still-visible matches
+// in that session. Only the bounded result buffer needs updating.
+func linkNextRequest(recent []*exchange, request *action.Event) {
+	for _, x := range recent {
+		event := x.Request
+		if event == nil {
+			event = x.Reply
+		}
+		if x.Next == nil && event.Source == request.Source && event.Session == request.Session {
+			x.Next = request
+		}
+	}
+}
+
 func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	if strings.TrimSpace(q.Text) == "" || q.Offset != 0 {
 		return nil, errors.New("context requires text and does not support offset")
@@ -225,6 +239,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	}
 	// Keep only the current turn per session and the most recent matches.
 	type cursor struct {
+		turn         string
 		current      *exchange
 		matched      bool
 		replyMatched bool
@@ -239,8 +254,16 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 		key := [2]string{e.Source, e.Session}
 		c := sessions[key]
 		if c == nil {
-			c = &cursor{current: &exchange{}}
+			c = &cursor{turn: e.Turn, current: &exchange{}}
 			sessions[key] = c
+		} else if e.Type == action.User || c.turn != e.Turn {
+			if e.Type == action.User {
+				c.current.Next = &e
+				if c.current.Request == nil {
+					linkNextRequest(recent, &e)
+				}
+			}
+			*c = cursor{turn: e.Turn, current: &exchange{Previous: c.current.Reply}}
 		}
 		var loc []int
 		if q.Role == "" || e.Type == q.Role+"_message" {
@@ -252,17 +275,8 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 			e = action.Preview(e)
 		}
 		if e.Type == action.User {
-			c.current.Next = &e
-			c.current = &exchange{Previous: c.current.Reply, Request: &e}
-			c.matched, c.replyMatched = false, false
+			c.current.Request = &e
 		} else {
-			if c.current.Request != nil && c.current.Request.Turn != e.Turn {
-				return nil
-			}
-			if c.current.Request == nil && c.current.Reply != nil && c.current.Reply.Turn != e.Turn {
-				c.current = &exchange{Previous: c.current.Reply}
-				c.matched, c.replyMatched = false, false
-			}
 			if c.replyMatched && c.current.Match == nil {
 				c.current.Match = c.current.Reply
 			}

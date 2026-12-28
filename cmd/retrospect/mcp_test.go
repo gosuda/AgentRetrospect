@@ -10,6 +10,32 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func TestContextIncludesStandaloneRepliesBetweenRequests(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	invoke(t, "", "enable", "demo")
+	const rows = `{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t1","event_id":"u1","timestamp":"2026-01-01T00:00:00Z","type":"user_message","content":"check status"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t1","event_id":"a1","timestamp":"2026-01-01T00:00:01Z","type":"assistant_message","content":"status pending"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t2","event_id":"a2","timestamp":"2026-01-01T00:00:02Z","type":"assistant_message","content":"status changed"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t2","event_id":"a3","timestamp":"2026-01-01T00:00:03Z","type":"assistant_message","content":"status ready"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t3","event_id":"u2","timestamp":"2026-01-01T00:00:04Z","type":"user_message","content":"confirm status"}`
+	invoke(t, rows, "import", "--source", "demo")
+	got := invoke(t, "", "context", "--project", "app", "--text", "status")
+	var result struct {
+		Count    int        `json:"matched_turns"`
+		Examples []exchange `json:"examples"`
+	}
+	if err := json.Unmarshal([]byte(got), &result); err != nil || result.Count != 3 || len(result.Examples) != 3 {
+		t.Fatal(got)
+	}
+	last, solo, first := result.Examples[0], result.Examples[1], result.Examples[2]
+	if solo.Request != nil || solo.Previous == nil || solo.Previous.ID != "a1" ||
+		solo.Match == nil || solo.Match.ID != "a2" || solo.Reply == nil || solo.Reply.ID != "a3" ||
+		solo.Next == nil || solo.Next.ID != "u2" || first.Next == nil || first.Next.ID != "u2" ||
+		last.Previous == nil || last.Previous.ID != "a3" {
+		t.Fatal(got)
+	}
+}
+
 func TestMCPProjectEvidence(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("RETROSPECT_HOME", dir)
