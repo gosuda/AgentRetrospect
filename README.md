@@ -58,7 +58,7 @@ The default server exposes seven tools:
 
 | Tool | Use |
 | --- | --- |
-| `overview` | Count visible messages, sessions and usage records by source. |
+| `overview` | Count messages, sessions and usage records, and total measured and estimated tokens by source. |
 | `list_sessions` | Page through sessions in a time window. |
 | `search` | Find literal text, see surrounding exchanges or browse a session. |
 | `read_turns` | Retrieve full sanitized messages by turn ID. |
@@ -68,11 +68,19 @@ The default server exposes seven tools:
 
 Discovery and message tools accept `source`, `from` and `until`. Pass `next_offset` as `offset` for paged results. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets.
 
+`overview` sums `measured_tokens` and `estimated_tokens` over the same records as `usage_records`. A missing kind returns `null`; a recorded zero returns `0`. A delayed usage event counts when recorded in `overview`, but belongs to the turn's first reply in CLI `report`.
+
 For optional [retrospective](skill/agent-retrospect/SKILL.md) or [career](skill/agent-retrospect-career/SKILL.md) guidance, copy the corresponding skill directory into your host's skills folder.
 
 ### Search with context
 
-Use `search` with `{"text":"lockfile","context":true}` or run `retrospect context --project sample --text lockfile`. The result counts matching turns and returns the latest six examples by default, newest first. Each includes the previous reply, request, last reply and next request when available within the session and date window. Use `limit` (1–50), not `offset`. A `role` filter applies to matches, not their neighbors.
+Use `search` with `{"text":"lockfile","context":true,"session_id":"setup","role":"assistant"}` or run:
+
+```sh
+retrospect context --project sample --text lockfile --session setup --role assistant
+```
+
+The result counts matching turns and returns the latest six examples by default, newest first. Each includes the previous reply, request, last reply and next request when available within the session and date window. Use `limit` (1–50), not `offset`. The optional role (`user` or `assistant`) filters matches, keeping both sides of the exchange.
 
 For chronological excerpts, omit `context`. Supply `text` to search or just `source` and `session_id` to browse a session.
 

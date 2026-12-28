@@ -42,7 +42,8 @@ const help = `retrospect: explore local conversation history with your agent
   collect                             same flags as import; quiet, fail-open
   report --project ID [--from DATE --until DATE] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
-  context --project ID --text TEXT [--source NAME] [--limit 6] [--from DATE --until DATE]
+  context --project ID --text TEXT [--source NAME] [--session ID] [--role user|assistant]
+          [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
   history --project ID                list saved review decisions as JSON
@@ -148,6 +149,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	switch command {
 	case "context":
 		query.scope.flags(flags)
+		flags.StringVar(&query.Session, "session", "", "session ID")
+		flags.StringVar(&query.Role, "role", "", "match user or assistant messages (default both)")
 		flags.StringVar(&query.Text, "text", "", "literal text in a request or reply")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
 	case "mcp":

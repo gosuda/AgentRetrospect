@@ -97,7 +97,7 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if got := call(a, "annotations", map[string]any{"unclassified": true}); !strings.Contains(got, `"u2"`) || strings.Contains(got, `"u1"`) {
 		t.Fatal(got)
 	}
-	if got := call(a, "overview", map[string]any{"until": "2026-01-10"}); !strings.Contains(got, `"requests":1`) {
+	if got := call(a, "overview", map[string]any{"until": "2026-01-10"}); !strings.Contains(got, `"requests":1`) || !strings.Contains(got, `"measured_tokens":203`) || !strings.Contains(got, `"estimated_tokens":null`) {
 		t.Fatal(got)
 	}
 	if got := call(a, "list_sessions", map[string]any{"limit": 1}); !strings.Contains(got, "next_offset") || strings.Contains(got, "lint") {
@@ -120,6 +120,20 @@ func TestMCPProjectEvidence(t *testing.T) {
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
 	reader := connect("long", false)
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"estimate","timestamp":"2026-02-02T01:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":7}}
+{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"more","timestamp":"2026-02-02T02:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":8}}
+{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"zero","timestamp":"2026-02-02T03:00:00Z","type":"usage","usage":{"kind":"measured","tokens":0}}`, "import", "--source", "demo")
+	if got := call(reader, "overview", map[string]any{"from": "2026-02-02"}); !strings.Contains(got, `"measured_tokens":0`) || !strings.Contains(got, `"estimated_tokens":15`) || !strings.Contains(got, `"usage_records":3`) {
+		t.Fatal(got)
+	}
+	for _, tc := range []struct{ role, session, want string }{
+		{"assistant", "setup", "1"}, {"user", "setup", "0"}, {"assistant", "lint", "0"},
+	} {
+		got := invoke(t, "", "context", "--project", "sample", "--text", "lockfile", "--session", tc.session, "--role", tc.role)
+		if !strings.Contains(got, `"matched_turns":`+tc.want) || tc.want == "1" && !strings.Contains(got, `"u1"`) {
+			t.Fatal(got)
+		}
+	}
 	reject("search", map[string]any{"context": true, "text": "pnpm", "offset": 1})
 	if got := call(reader, "search", map[string]any{"text": "API.V2", "context": true, "role": "user"}); !strings.Contains(got, `"matched_turns":0`) {
 		t.Fatal(got)

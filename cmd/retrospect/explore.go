@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -308,13 +309,15 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 }
 
 func explore(s *mcp.Server, db store.Store, project string) {
-	register(s, "overview", "Count visible messages, sessions and usage records by source for the selected period.", func(q scope) (any, error) {
+	register(s, "overview", "Count messages, sessions and usage records by source. Token totals use record timestamps; null means no records of that kind.", func(q scope) (any, error) {
 		type counts struct {
 			TimeOrigins map[string]int `json:"time_origins"`
 			Sessions    int            `json:"sessions"`
 			Requests    int            `json:"requests"`
 			Replies     int            `json:"replies"`
 			Usage       int            `json:"usage_records"`
+			Measured    *int64         `json:"measured_tokens"`
+			Estimated   *int64         `json:"estimated_tokens"`
 		}
 		out := map[string]*counts{}
 		seen := map[[2]string]bool{}
@@ -336,8 +339,19 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			if e.Type == action.Assistant {
 				c.Replies++
 			}
-			if e.Usage != nil {
+			if u := e.Usage; u != nil {
 				c.Usage++
+				total := &c.Measured
+				if u.Kind == "estimated" {
+					total = &c.Estimated
+				}
+				if *total == nil {
+					*total = new(int64)
+				}
+				if u.Tokens > math.MaxInt64-**total {
+					return errors.New("token total out of range")
+				}
+				**total += u.Tokens
 			}
 			return nil
 		})
