@@ -32,7 +32,7 @@ const help = `retrospect: local, cross-agent workflow reviews
   collect                             same flags as import; quiet, fail-open
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
-  review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID] [--coach PROGRAM]
+  review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID | --finding ID] [--coach PROGRAM]
   context --project ID --pattern ID [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
@@ -126,6 +126,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&source, "source", "", "source name")
 		flags.StringVar(&session, "session", "", "session ID")
 	}
+	var finding string
 	var limit int
 	if command == "report" || command == "review" || command == "context" {
 		date("from", &opts.From)
@@ -143,6 +144,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 			date("compare-until", &opts.CompareUntil)
 			flags.StringVar(&opts.Format, "format", "markdown", "markdown or json")
 		case "review":
+			flags.StringVar(&finding, "finding", "", "manually review an agent finding")
 			flags.StringVar(&coach, "coach", "", "trusted external dialogue program; receives review evidence")
 			flags.StringVar(&pattern, "pattern", "", "discuss only this report pattern ID")
 		}
@@ -206,7 +208,38 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		}
 		return report.Write(out, opts.Format)
 	}
-	events, err := db.Events(opts.Project)
+	var summary string
+	if finding != "" {
+		if pattern != "" {
+			return errors.New("choose one pattern or finding")
+		}
+		notes, err := db.Findings(opts.Project)
+		if err != nil {
+			return err
+		}
+		for _, f := range notes {
+			if f.ID == finding {
+				pattern = f.ID
+				summary = fmt.Sprintf("%s - %s | Hypothesis: %s | Proposed experiment: %s | Evaluation: %s", f.Analyst, f.Observation, f.Hypothesis, f.Experiment, f.Evaluation)
+				break
+			}
+		}
+		if summary == "" {
+			return errors.New("unknown finding")
+		}
+	}
+	var events []action.Event
+	var err error
+	if finding != "" {
+		err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
+			if e.Type == action.User {
+				events = append(events, action.Event{Project: e.Project, Type: e.Type, Time: e.Time})
+			}
+			return nil
+		})
+	} else {
+		events, err = db.Events(opts.Project)
+	}
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
 		return err
 	}
@@ -222,7 +255,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		if err != nil {
 			return err
 		}
-		return action.Review(ctx, events, history, action.ReviewOptions{ReportOptions: opts, Coach: coach, Pattern: pattern, Save: db.SaveDecision}, in, out)
+		return action.Review(ctx, events, history, action.ReviewOptions{ReportOptions: opts, Coach: coach, Pattern: pattern, Finding: summary, Save: db.SaveDecision}, in, out)
 	}
 	return errors.New("unknown project command")
 }

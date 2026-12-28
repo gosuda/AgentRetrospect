@@ -131,3 +131,9 @@ func (r *Report) markdown(out io.Writer) error {
 	}
 	return w.Flush()
 }
+
+// Preview returns a bounded excerpt for agent exploration.
+func Preview(e Event) Event {
+	e.Content = excerpt(e.Content)
+	return e
+}

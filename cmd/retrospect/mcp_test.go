@@ -42,6 +42,69 @@ func TestMCPHandoff(t *testing.T) {
 		return r.Content[0].(*mcp.TextContent).Text
 	}
 	a := connect("sample")
+	if got := call(a, "overview", map[string]any{"until": "2026-01-10"}); !strings.Contains(got, `"requests":1`) {
+		t.Fatal(got)
+	}
+	if got := call(a, "list_sessions", map[string]any{"limit": 1}); !strings.Contains(got, "next_offset") || strings.Contains(got, "lint") {
+		t.Fatal(got)
+	}
+	if got := call(a, "search", map[string]any{"text": "LOCKFILE"}); !strings.Contains(got, "a1") || strings.Contains(got, "a2") {
+		t.Fatal(got)
+	}
+	if got := call(a, "read_session", map[string]any{"source": "demo", "session_id": "setup", "offset": 1}); !strings.Contains(got, "a1") || strings.Contains(got, "u1") {
+		t.Fatal(got)
+	}
+	if got := call(a, "read_turns", map[string]any{"source": "demo", "session_id": "lint", "turn_ids": []string{"t2"}}); !strings.Contains(got, "u2") || strings.Contains(got, "u1") {
+		t.Fatal(got)
+	}
+	if got := call(a, "sample", map[string]any{"from": "2026-01-10"}); !strings.Contains(got, "u2") || strings.Contains(got, "a2") {
+		t.Fatal(got)
+	}
+	long := strings.Repeat("한", 900)
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"e","timestamp":"2026-02-01T00:00:00Z","type":"user_message","content":"`+long+`"}`, "import", "--source", "demo")
+	reader := connect("long")
+	var joined string
+	for offset := 0; offset < 2; offset++ {
+		var chunk results
+		data := call(reader, "read_turns", map[string]any{"source": "demo", "session_id": "s", "turn_ids": []string{"t"}, "offset": offset, "limit": 1})
+		if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Items) != 1 || (chunk.Next != nil) != (offset == 0) {
+			t.Fatal(data)
+		}
+		joined += chunk.Items[0].Content
+	}
+	if joined != long {
+		t.Fatal("chunk boundary changed message")
+	}
+	ref := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "a1"}
+	note := map[string]any{"analyst": "observer", "observation": "checked lockfile", "experiment": "try earlier", "evidence": []store.EventRef{ref}, "hypothesis": "password=hiddenValue"}
+	invalid := func(c *mcp.ClientSession) {
+		r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "save_finding", Arguments: note})
+		if err != nil || !r.IsError {
+			t.Fatal("accepted invalid evidence", err, r)
+		}
+	}
+	invalid(connect("other"))
+	note["counter_evidence"] = []store.EventRef{ref}
+	invalid(a)
+	ref.ID = "missing"
+	note["counter_evidence"] = []store.EventRef{ref}
+	invalid(a)
+	delete(note, "counter_evidence")
+	var f store.Finding
+	result := call(a, "save_finding", note)
+	if json.Unmarshal([]byte(result), &f) != nil || f.ID == "" || strings.Contains(result, "hiddenValue") || call(a, "brief", nil) != "[]" {
+		t.Fatal(result)
+	}
+	review := []string{"review", "--project", "sample", "--finding", f.ID}
+	gotReview := invoke(t, "reason\ntry\nCheck lockfile first\nyes\n", review...)
+	if strings.Contains(gotReview, "0 occurrences") || !strings.Contains(call(a, "experiments", nil), f.ID) {
+		t.Fatal(gotReview)
+	}
+	invoke(t, "stop\nyes\n", review...)
+	if call(a, "experiments", nil) != "[]" {
+		t.Fatal("withdrawal failed")
+	}
+
 	var patterns struct {
 		Patterns []struct {
 			ID string `json:"id"`
