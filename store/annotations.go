@@ -44,6 +44,15 @@ type Classification struct {
 
 // Annotate replaces whole label sets atomically. Clearing requires explicit intent.
 func (s Store) Annotate(project string, items []Annotation) error {
+	return s.annotate(project, items, false)
+}
+
+// AddLabels unions labels in the same atomic batch that validates the requests.
+func (s Store) AddLabels(project string, items []Annotation) error {
+	return s.annotate(project, items, true)
+}
+
+func (s Store) annotate(project string, items []Annotation, addOnly bool) error {
 	if !action.ValidID(project) || len(items) == 0 || len(items) > 500 {
 		return errors.New("provide a project and 1-500 annotations")
 	}
@@ -55,6 +64,9 @@ func (s Store) Annotate(project string, items []Annotation) error {
 				return fmt.Errorf("item %d: invalid or duplicate reference", i+1)
 			}
 			seen[r] = true
+			if addOnly && a.Clear {
+				return errors.New("clearing labels requires the CLI")
+			}
 			if a.Clear != (len(a.Labels) == 0) {
 				return fmt.Errorf("item %d: supply labels or explicitly clear them", i+1)
 			}
@@ -70,6 +82,31 @@ func (s Store) Annotate(project string, items []Annotation) error {
 				return fmt.Errorf("item %d: no matching user request in this project", i+1)
 			}
 			k := key("annotation", project, r.Source, r.Session, r.ID)
+			if addOnly {
+				var existing Labels
+				found, err := get(b, k, &existing)
+				if err != nil {
+					return err
+				}
+				if found {
+					changed := false
+					for axis, values := range a.Labels {
+						for _, value := range values {
+							if !slices.Contains(existing[axis], value) {
+								existing[axis] = append(existing[axis], value)
+								changed = true
+							}
+						}
+					}
+					if !changed {
+						continue
+					}
+					if err := existing.Validate(); err != nil {
+						return fmt.Errorf("item %d after merging: %w", i+1, err)
+					}
+					a.Labels = existing
+				}
+			}
 			if a.Clear {
 				err = b.Delete(k, nil)
 			} else {
@@ -80,6 +117,17 @@ func (s Store) Annotate(project string, items []Annotation) error {
 			}
 		}
 		return nil
+	})
+}
+
+// ClearAnnotations removes only the selected project's request labels.
+func (s Store) ClearAnnotations(project string) error {
+	if !action.ValidID(project) {
+		return errors.New("invalid project")
+	}
+	return s.update(func(b *pebble.Batch) error {
+		span := bounds("annotation", project)
+		return b.DeleteRange(span.LowerBound, span.UpperBound, nil)
 	})
 }
 

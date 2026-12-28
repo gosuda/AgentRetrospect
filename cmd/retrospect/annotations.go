@@ -155,15 +155,15 @@ func (q trendQuery) trends(db store.Store, project string) (any, error) {
 	return map[string]any{"project_id": project, "interval": q.Interval, "periods": periods}, err
 }
 
-func (b annotationBatch) save(db store.Store, project string) (any, error) {
-	if err := db.Annotate(project, b.Items); err != nil {
+func (b annotationBatch) save(write func(string, []store.Annotation) error, project string) (any, error) {
+	if err := write(project, b.Items); err != nil {
 		return nil, err
 	}
 	return map[string]int{"processed": len(b.Items)}, nil
 }
 
 func classificationTools(s *mcp.Server, db store.Store, project string) {
-	register(s, "annotate", "With consent, replace request labels. Choose dimensions relevant to the question; each maps to an array of lowercase slugs. Use clear:true with empty labels to remove. Not a decision.", func(b annotationBatch) (any, error) { return b.save(db, project) })
+	register(s, "annotate", "With consent, add distinct labels to user requests. Existing labels are preserved. Clearing or replacing labels requires the CLI.", func(b annotationBatch) (any, error) { return b.save(db.AddLabels, project) })
 	register(s, "annotations", "Page user request references and labels. Require all supplied labels; unclassified selects requests without labels.", func(q annotationQuery) (any, error) { return q.list(db, project) })
 	register(s, "trends", "Count requests, classification coverage and matches per UTC period and source. Label counts cover matches only. Interval: day, week, month (default), quarter, year or all.", func(q trendQuery) (any, error) { return q.trends(db, project) })
 }
@@ -214,7 +214,7 @@ func classificationCommand(db store.Store, command string, args []string, in io.
 		if dec.Decode(new(any)) != io.EOF {
 			return errors.New("expected one JSON batch")
 		}
-		result, err = batch.save(db, *project)
+		result, err = batch.save(db.Annotate, *project)
 	case "annotations":
 		result, err = q.list(db, *project)
 	case "trends":

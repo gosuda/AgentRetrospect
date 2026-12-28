@@ -91,7 +91,7 @@ The first case suggests work the agent could take over. The second is a reason t
 | How did a theme change? | `annotations`, `trends`; `annotate` to label selected requests |
 | What did we learn? | `findings`, `save_finding` |
 | What did the developer actually approve? | `brief`, `experiments` |
-| What guidance can the agent use? | `playbook`, `career_playbook` |
+| What guidance can the agent use? | `playbook` (default: `retrospect`), or `playbook` with `{"name":"career"}` |
 
 Discovery and message tools accept `source`, `from` and `until`. For paged results, pass `next_offset` as `offset`. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets. A sample can suggest a question, not establish a frequency.
 
@@ -138,7 +138,8 @@ retrospect annotations --project sample --label contract-scope=local
 retrospect trends --project sample --interval week --label topic=tooling
 ```
 
-- Labels belong to user requests and are separate from the original events. Each batch atomically replaces all labels on 1–500 distinct requests. To clear one, send its `ref` with `"clear":true,"labels":{}`. Reimport preserves labels; deleting a session removes them.
+- Labels are separate from the original events. Batches cover 1–500 distinct user requests and commit atomically. MCP `annotate` **only adds** labels: existing values survive, repeated values across calls are ignored and exceeding the per-dimension limit rejects the batch. Require host approval for writes if unwanted additions could distort your analysis.
+- CLI `retrospect annotate` **replaces** all labels on each specified request. To clear one, send its `ref` with `"clear":true,"labels":{}` through the CLI. Reimport preserves labels; deleting a session removes them.
 - Use lowercase slugs for dimension names and values (same syntax as source names), with 1–16 distinct values per dimension. Keep private text out of labels. `--label dimension=value` is repeatable. `--task`, `--intent`, `--topic`, `--principle` and `--stance` are convenient filters for common dimensions. All supplied values must match. MCP accepts the same `labels` object for filtering.
 - Both queries accept source and date filters. `annotations` pages through references with `--offset` and `--limit`. `trends` groups by UTC `day`, ISO `week`, `month` (default), `quarter`, `year` or `all`, then source. Each group shows `requests`, `classified` (any labels), `matched` and per-label `counts` among matches. With no label filters, all requests match. Counts can overlap. Missing periods mean no observations, and partial labeling is not evidence of low interest.
 
@@ -230,9 +231,10 @@ retrospect exclude app
 retrospect include app
 retrospect delete --project app --source omp --session SESSION_ID
 retrospect clear-reviews --project app
+retrospect clear-annotations --project app
 ```
 
-Exclusions match exact project and workspace strings before and after mapping. They block new imports, not access to stored records. Session deletion leaves an ID marker to prevent replay. Findings and decisions are separate: `clear-reviews` removes both for the project. Neither command modifies original files or exported reports. Logical deletion does not erase backups or old storage pages.
+Exclusions match exact project and workspace strings before and after mapping. They block new imports, not access to stored records. Session deletion leaves an ID marker to prevent replay. `clear-reviews` removes findings and decisions but preserves labels. `clear-annotations` removes only the selected project's labels, leaving messages, findings and decisions intact. Neither modifies original files or exported reports. Logical deletion does not erase backups or old storage pages.
 
 Known credential formats and common secret assignments are masked before persistence. Sensitive identifiers are rejected rather than merged. Redaction is best-effort, **not encryption**. Review excerpts and reports before sharing them. Third-party producers are responsible for selecting visible text.
 

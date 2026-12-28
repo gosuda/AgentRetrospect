@@ -42,11 +42,35 @@ func TestMCPHandoff(t *testing.T) {
 		return r.Content[0].(*mcp.TextContent).Text
 	}
 	a := connect("sample")
+	reject := func(tool string, args map[string]any) {
+		t.Helper()
+		r, err := a.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+		if err != nil || !r.IsError {
+			t.Fatal(tool, err, r)
+		}
+	}
+	var core, career string
+	if json.Unmarshal([]byte(call(a, "playbook", nil)), &core) != nil ||
+		json.Unmarshal([]byte(call(a, "playbook", map[string]any{"name": "career"})), &career) != nil ||
+		core != invoke(t, "", "skill") || career != invoke(t, "", "skill", "career") {
+		t.Fatal("wrong playbook")
+	}
+	reject("playbook", map[string]any{"name": "unknown"})
 	labels := map[string][]string{"task": {"setup"}, "topic": {"dependencies", "tooling"}, "intent": {"correction"}}
-	batch := map[string]any{"items": []store.Annotation{{
-		Ref: store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}, Labels: labels,
-	}}}
+	first := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
+	batch := map[string]any{"items": []store.Annotation{{Ref: first, Labels: labels}}}
 	call(a, "annotate", batch)
+	add := map[string]any{"items": []store.Annotation{{Ref: first, Labels: store.Labels{"topic": {"tooling", "build"}}}}}
+	call(a, "annotate", add)
+	call(a, "annotate", add)
+	reject("annotate", map[string]any{"items": []store.Annotation{{Ref: first, Clear: true, Labels: store.Labels{}}}})
+	reject("annotate", map[string]any{"items": []store.Annotation{
+		{Ref: store.EventRef{Source: "demo", Session: "lint", Turn: "t2", ID: "u2"}, Labels: labels},
+		{Ref: first, Labels: store.Labels{"topic": strings.Fields("a b c d e f g h i j k l m n")}},
+	}})
+	if got := call(a, "annotations", nil); !strings.Contains(got, `"correction"`) || !strings.Contains(got, `"dependencies"`) || strings.Count(got, `"build"`) != 1 || strings.Count(got, `"tooling"`) != 1 {
+		t.Fatal(got)
+	}
 	if got := call(a, "trends", map[string]any{"labels": map[string][]string{"topic": {"tooling"}}, "interval": "week"}); !strings.Contains(got, `"2026-W01":{"demo":{"requests":1,"classified":1,"matched":1`) || !strings.Contains(got, `"2026-W02":{"demo":{"requests":1,"classified":0,"matched":0`) {
 		t.Fatal(got)
 	}
@@ -170,7 +194,19 @@ func TestMCPHandoff(t *testing.T) {
 	if strings.Contains(got, "privateSample") || !strings.Contains(got, "Check lockfile") || call(b, "brief", nil) != "[]" || call(connect("other"), "findings", nil) != "[]" {
 		t.Fatal(got)
 	}
+	invoke(t, "", "clear-annotations", "--project", "other")
+	if !strings.Contains(call(a, "annotations", nil), `"build"`) {
+		t.Fatal("cross-project label loss")
+	}
+	invoke(t, "", "clear-annotations", "--project", "sample")
+	if got := call(a, "annotations", nil); strings.Contains(got, `"build"`) || !strings.Contains(got, `"u1"`) || call(a, "findings", nil) == "[]" {
+		t.Fatal(got)
+	}
+	call(a, "annotate", batch)
 	invoke(t, "", "clear-reviews", "--project", "sample")
+	if !strings.Contains(call(b, "annotations", nil), `"tooling"`) {
+		t.Fatal("clearing reviews removed labels")
+	}
 	if call(b, "findings", nil) != "[]" {
 		t.Fatal("retained notes")
 	}

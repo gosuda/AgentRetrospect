@@ -19,7 +19,7 @@ Look for a case that would change your interpretation. “Go ahead” after a de
 
 ## Keep what will matter later
 
-For a frequency question, `report` and `context` (MCP: `patterns` and `context`) offer repeat candidates. `trends` counts optional labels; compare coverage and inspect unclassified requests before generalizing. Choose dimensions that fit the question. With permission, `annotate` replaces all labels on the referenced requests, so check existing labels first.
+For a frequency question, `report` and `context` (MCP: `patterns` and `context`) offer repeat candidates. `trends` counts optional labels; compare coverage and inspect unclassified requests before generalizing. Choose dimensions that fit the question. With permission, MCP `annotate` adds labels without removing existing ones. CLI `retrospect annotate` replaces the full label set, so check existing labels first.
 
 When an insight is worth remembering, offer a short observation with source, session, turn and event references rather than copying private text. With consent, `save_finding` records evidence and counterexamples. An experiment is optional. A finding is not a standing instruction.
 
