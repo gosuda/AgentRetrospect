@@ -107,6 +107,8 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			}
 			return put(b, session, total)
 		}
+		var index *indexWriter
+		var indexProject string
 		mappings := map[string]string{}
 		for i, e := range items {
 			if p.Excluded[project] || p.Excluded[e.Project] || p.Excluded[e.Workspace] {
@@ -181,7 +183,29 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			if err := put(b, id, row); err != nil {
 				return err
 			}
+			if e.Project != indexProject {
+				if index != nil {
+					if err := index.finish(b); err != nil {
+						return err
+					}
+				}
+				indexProject = e.Project
+				index, err = openIndex(b, e.Project)
+				if err != nil {
+					return err
+				}
+			}
+			if index != nil {
+				if err := index.add(b, row, id); err != nil {
+					return err
+				}
+			}
 			counts.Added++
+		}
+		if index != nil {
+			if err := index.finish(b); err != nil {
+				return err
+			}
 		}
 		return flush()
 	})
@@ -230,6 +254,12 @@ func (s Store) Delete(project, source, session string) error {
 			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
 				return err
 			}
+		}
+		// Drop derived postings with the session. Rebuild from remaining
+		// sanitized events on the next indexed search, never from source files.
+		search := bounds(searchVersion, project)
+		if err := b.DeleteRange(search.LowerBound, search.UpperBound, nil); err != nil {
+			return err
 		}
 		return put(b, k, 0)
 	})

@@ -13,9 +13,10 @@ import (
 
 // Encode tie breakers in byte order, including identifiers containing JSON escapes.
 func timelineKey(r record) []byte {
-	return key("timeline", r.Project, stamp(r.Time), hex.EncodeToString([]byte(r.Source)), hex.EncodeToString([]byte(r.Session)), fmt.Sprintf("%020d", r.Sequence))
+	return key("timeline", r.Project, stamp(r.Time), hex.EncodeToString([]byte(r.Source)), hex.EncodeToString([]byte(r.Session)), sequenceKey(r.Sequence))
 }
-func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
+func stamp(t time.Time) string        { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
+func sequenceKey(sequence int) string { return fmt.Sprintf("%020d", sequence) }
 
 // Backfill databases created before the timeline existed, atomically with the
 // marker. Normal imports maintain the index even before the first scan.

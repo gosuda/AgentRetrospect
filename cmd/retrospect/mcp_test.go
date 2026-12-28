@@ -19,7 +19,13 @@ func TestContextIncludesStandaloneRepliesBetweenRequests(t *testing.T) {
 {"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t2","event_id":"a3","timestamp":"2026-01-01T00:00:03Z","type":"assistant_message","content":"status ready"}
 {"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"t3","event_id":"u2","timestamp":"2026-01-01T00:00:04Z","type":"user_message","content":"confirm status"}`
 	invoke(t, rows, "import", "--source", "demo")
+	// Both literals select the same messages. The short one must use the
+	// timeline, the longer one exercises overlapping indexed neighborhoods.
+	baseline := invoke(t, "", "context", "--project", "app", "--text", "st")
 	got := invoke(t, "", "context", "--project", "app", "--text", "status")
+	if got != baseline {
+		t.Fatalf("indexed: %s\nscan: %s", got, baseline)
+	}
 	var result struct {
 		Count    int        `json:"matched_turns"`
 		Examples []exchange `json:"examples"`
@@ -33,6 +39,33 @@ func TestContextIncludesStandaloneRepliesBetweenRequests(t *testing.T) {
 		solo.Next == nil || solo.Next.ID != "u2" || first.Next == nil || first.Next.ID != "u2" ||
 		last.Previous == nil || last.Previous.ID != "a3" {
 		t.Fatal(got)
+	}
+}
+
+func TestSparseSearchMatchesTimeline(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	invoke(t, "", "enable", "demo")
+	const rows = `{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"one","event_id":"a","timestamp":"2026-01-01T12:00:00Z","type":"assistant_message","content":"before"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"two","event_id":"b","timestamp":"2026-01-02T00:00:00Z","type":"user_message","content":"request"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"two","event_id":"c","timestamp":"2026-01-02T01:00:00Z","type":"assistant_message","content":"검색어.v2"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"other","turn_id":"two","event_id":"c","timestamp":"2026-01-02T01:00:00Z","type":"assistant_message","content":"검색어.V2"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"two","event_id":"d","timestamp":"2026-01-02T02:00:00Z","type":"assistant_message","content":"final"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"three","event_id":"e","timestamp":"2026-01-02T03:00:00Z","type":"assistant_message","content":"standalone"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"four","event_id":"f","timestamp":"2026-01-03T00:00:00Z","type":"user_message","content":"next"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"five","event_id":"g","timestamp":"2026-01-03T01:00:00Z","type":"user_message","content":"검색어.v2"}`
+	invoke(t, rows, "import", "--source", "demo")
+	for _, args := range [][]string{
+		{"context", "--role", "assistant", "--session", "s"},
+		{"context", "--from", "2026-01-02", "--until", "2026-01-03"},
+		{"context", "--limit", "2"},
+		{"explore", "--offset", "1", "--limit", "1"},
+	} {
+		args = append(args, "--project", "app", "--text")
+		want := invoke(t, "", append(args, "검색")...)
+		got := invoke(t, "", append(args, "검색어.V2")...)
+		if got != want {
+			t.Fatalf("%v indexed: %s\nscan: %s", args, got, want)
+		}
 	}
 }
 
