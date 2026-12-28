@@ -1,138 +1,66 @@
 # AgentRetrospect
 
-A local Go CLI for improving how you work with coding agents. Collect visible conversations, inspect recurring corrections and retries, and decide with the developer what to try next. Bring the approved experiment to another agent, then revisit it after new work.
+**Automate the work around human judgment.**
 
-The default workflow needs **no API key, model, server or agent plugin**. It never changes project instructions. Native readers support **Claude Code (`claude`), Cursor (`cursor`), Antigravity CLI (`agy`), Oh My Pi (`omp`), Codex and OpenCode**. Any other agent can send [v1 JSONL](#v1-event-protocol).
+AgentRetrospect is a local CLI and MCP server that lets your coding agent search conversations across tools and sessions. Your agent can recover why you made a decision, compare it with the situation today and bring you the trade-offs without asking you to reconstruct the history.
 
-## Start with a sample
+Short feedback loops are valuable. Seeing a prototype may change what you want. Digging through old sessions to explain the same constraint again costs time you could spend making that choice.
 
-With Go 1.25 or newer, run from the repository root:
+## What still needs your judgment?
+
+Suppose your agent proposes removing a compatibility layer. Instead of tracking down the original discussion yourself, ask:
+
+> Find out why we kept this layer. What alternatives did we reject, and which assumptions still hold? Check the current code against the discussion and show me what I need to decide.
+
+A useful answer might be:
+
+> We kept the old protocol because a partner couldn't upgrade. The new client no longer needs it, but our tests only cover clients we ship. I found no confirmation that the partner has upgraded. We can simplify the internal adapter independently. The open question is how long we're willing to support the old protocol.
+
+**AgentRetrospect** supplies the saved exchanges, timestamps and source references. **Your agent** interprets them and checks the current code with its own tools. **You** decide what commitment to make. An earlier decision explains a constraint; it doesn't settle whether that constraint still applies.
+
+The CLI needs no model, API key or background service. It never edits your project instructions.
+
+[Try the demo](#try-it-on-four-messages) · [Connect your agent](#explore-with-your-current-agent) · [Import your own history](#collect-selected-conversations) · [Data controls](#data-controls)
+
+## Try it on four messages
+
+With Go 1.25+ and your Go bin directory on `PATH`, run from this checkout:
 
 ```sh
 go install ./cmd/retrospect
 retrospect enable demo
 retrospect import --source demo examples/demo.jsonl
-retrospect report --project sample
-retrospect review --project sample
-retrospect brief --project sample
+retrospect explore --project sample --text pnpm --role user
+retrospect show --project sample --source demo --session setup --turn t1
 ```
 
-Put your Go bin directory on `PATH`, or use `go run ./cmd/retrospect` instead of `retrospect`. To install without a checkout: `go install github.com/gosuda/AgentRetrospect/cmd/retrospect@latest`.
+The [sample](examples/demo.jsonl) contains two requests to use pnpm, one in `setup` and one in `lint`. The first reply says the agent checked the lockfile. Nothing shows that the second session had access to that exchange. Before turning a repeated request into a rule, ask whether the next agent could have found the answer in the repository.
 
-The [sample](examples/demo.jsonl) contains two corrections about the package manager. In `review`, explain the problem, choose `try`, enter a plan such as “Check the lockfile before installing dependencies; no more package-manager corrections this week” and confirm `yes`. Run `brief` to see what a second agent would receive. Re-importing the sample does **not** create new work or prove that the experiment succeeded.
+Use `go run ./cmd/retrospect` instead of `retrospect` without installing. To install the latest published version outside a checkout, use `go install github.com/gosuda/AgentRetrospect/cmd/retrospect@latest`.
 
-## Collect selected conversations
+## Explore from the terminal
 
-All sources start disabled. `enable` grants permission; it does not scan your machine. Each import reads the file you name or a finite stream on stdin. Use a stable `--project` ID to connect agents and worktrees intentionally. Without an explicit override, a confirmed workspace mapping takes priority over event `project_id` and then `workspace`.
+`retrospect status` lists project IDs, sessions, collection settings and the local database path. Pick a project and start wherever your question leads:
 
 ```sh
-retrospect project register app .
-retrospect project alias app ../app-worktree
-retrospect project list
-retrospect capabilities
-retrospect import --source claude --diagnostics json session.jsonl
+# Browse visible exchanges in chronological order, without a search term.
+retrospect explore --project sample --limit 2
+
+# Find a literal phrase in replies, even if it occurs late in a long message.
+retrospect explore --project sample --text lockfile --role assistant
+
+# Compare the actual requests in a time window.
+retrospect explore --project sample --from 2026-01-01 --until 2026-01-10 --role user
+
+# Read a complete sanitized session as JSONL.
+retrospect show --project sample --source demo --session lint
 ```
 
-Register and alias show projects with the same Git origin when available and require a typed yes. Mappings apply to future imports with an exact workspace match. Use an absolute foreign path for a workspace on another machine. Inputs without workspace still require an explicit project when no project ID is present. Mappings do not move existing records. Exclusions apply to original and mapped IDs.
+`explore` returns JSON with `items` and, when more matches exist, `next_offset`. Pass that value as `--offset`. Page size is 1–50, default 10. Narrow by `--source`, `--session`, `--role user|assistant`, or case-insensitive `--text`. Search shows one excerpt per matching message, around its first match. Use `show` for exact wording. Neither command requires annotations. Dates are UTC, `--from` inclusive and `--until` exclusive.
 
-Capabilities describe available reader features. The optional v1 fields `time_origin` and `id_origin` record actual provenance. Reports and MCP overview count event times by origin. Missing origins are unknown. Cursor can use request_clock, inherited or file_mtime. IDs may be native, derived or ordinal. Canonical producers can use provided.
+## Explore with your current agent
 
-Diagnostics are per decoded input or watch segment. Records split into emitted, ignored and unknown. Partial counts emitted messages with unrecognized blocks. Emitted splits into imported, duplicate and skipped. Warnings flag unknown layouts or an input with no visible messages. Recognition is best effort and depends on known record types. The default output retains the existing counts and prints warnings to stderr.
-
-```sh
-retrospect enable claude
-retrospect enable cursor
-retrospect enable agy
-retrospect enable omp
-retrospect enable codex
-retrospect enable opencode
-```
-
-| Source | Input and example | If collection fails or is empty |
-| --- | --- | --- |
-| `claude` | `retrospect import --source claude --project app "$HOME/.claude/projects/<project>/<session>.jsonl"` | Use a main Claude Code session with sessionId, uuid, timestamp and message.content. The native cwd is the workspace fallback. |
-| `cursor` | `retrospect import --source cursor --project app "$HOME/.cursor/projects/<workspace>/agent-transcripts/<id>/<id>.jsonl"` | Use an explicit project for local transcripts. Flat <id>.jsonl and complete non-delta CLI stream-json captures are also supported. |
-| `agy` | `retrospect import --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"` | Use the actual conversation UUID and keep the native `<uuid>/.system_generated/logs/` path. `transcript.jsonl` is also accepted; prefer the full file. Steps omit workspace, so specify `--project`. Only completed explicit requests in `<USER_REQUEST>` and corresponding model replies are imported. Do not assign every conversation under `brain` to one project. |
-| `omp` | `retrospect import --source omp --project app "$HOME/.omp/agent/sessions/<encoded-cwd>/<session>.jsonl"` | Use the original session JSONL, not HTML export. Check your profile or `PI_CODING_AGENT_DIR`. Headers, optional title slots, parent-linked messages and `forkedAt` are recognized. Synthetic prompts, tool results and non-text blocks are not conversation text. |
-| `codex` | `retrospect import --source codex --project app /path/to/rollout.jsonl` | Choose an uncompressed local session under `$CODEX_HOME/sessions` (usually `~/.codex/sessions`). Start at `session_meta`, not a tail fragment or `history.jsonl`. The rollout format is version-dependent; use the v1 protocol for unsupported versions. |
-| `opencode` | `opencode session export SESSION_ID \| retrospect import --source opencode --project app` | Use `opencode session list` to find the session. Older versions use `opencode export SESSION_ID`. Feed one complete JSON export, not a database or streaming run log. Re-export to collect later turns. |
-| Any other agent | `retrospect enable my-agent`, then `retrospect import --source my-agent --project app events.jsonl` | Check `schema_version`, source spelling, IDs and timestamps. Use `--format jsonl` to send canonical events even under a built-in source name. |
-
-### Claude Code and Cursor layouts
-
-The [sanitized fixtures](adapter/testdata) model Claude Code session JSONL, Cursor IDE role/message JSONL and Cursor CLI type/message stream-json. For Claude Code, resumed messages retain their UUIDs and replies follow parent links through tool records. Cursor local IDE and CLI transcripts use the file stem as session ID when absent and record numbers when UUIDs are missing. Use one append-only file per session. Keep records in their original order. CLI captures use session_id and timestamp_ms when provided. SQLite stores, streamed deltas and legacy plain text exports are outside these layouts.
-
-Cursor dates may be approximate. The reader prefers record timestamps, then a supported English timestamp wrapper with UTC offset. Undated replies inherit the request clock. With no clock it uses file modification time at first import, preserved on replay. This may place historic requests in one date window. Both readers omit token usage, skip subagents directories and marked sidechains, and select visible text only. Use `--format jsonl` for canonical v1 producers under either name.
-
-**Incremental collection:** `watch` runs outside the coding agent. It polls explicit paths or quoted file globs (5 seconds by default), checking files when size or modification time changes. For v1 JSONL, a running watcher hashes the committed prefix and decodes only appended records when it matches. The checkpoint advances in memory after successful ingestion. Rewrites, truncation, skipped records and native formats use full replay. It retries incomplete snapshots; Ctrl+C stops it. Quote globs so new matching files are discovered. Use absolute paths; the program does not expand `~` itself.
-
-```sh
-retrospect watch --source claude --project app "$HOME/.claude/projects/<project>/*.jsonl"
-retrospect watch --source cursor --project app "$HOME/.cursor/projects/<workspace>/agent-transcripts/*/*.jsonl"
-retrospect watch --source omp --project app --interval 10s "$HOME/.omp/agent/sessions/<encoded-cwd>/*.jsonl"
-retrospect watch --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"
-```
-
-A fresh watcher replays the selected files safely. For exporters that rewrite a file without changing size or mtime, use `import` explicitly. Snapshots are append-oriented, not a mirror of source edits or deletions. Do not mix two export representations of the same session. Forks with identifiable copied prefixes can be filtered; missing provenance can still cause duplicate history.
-
-**Optional one-shot hooks:** `collect` takes the same arguments as `import`, emits no application output, and exits successfully on collection errors or a two-second timeout. Invoke it asynchronously with a completed file or finite stdin. It may drop data; use `import` for diagnostics or recovery. Prefer `watch` to avoid coupling agent execution to hooks.
-
-```sh
-retrospect status
-retrospect disable claude
-retrospect disable cursor
-retrospect disable agy
-retrospect disable omp
-retrospect disable codex
-retrospect disable opencode
-retrospect disable my-agent
-```
-
-Disabling a source blocks future ingestion and stops its watcher at the next poll. It does not erase prior records. Check the same `RETROSPECT_HOME` and source in `status` if a collector and the CLI disagree. If the database is busy, finish the competing operation and replay the snapshot.
-
-## Classify requests and compare trends
-
-Annotations are editable interpretations of **user messages**, not edits to the transcript or approved instructions. Project, source and UTC time come from the original event. A person or an agent can assign multiple labels for `task`, `intent`, `topic`, `principle` and `stance`. No model runs automatically.
-
-After importing the sample, use `retrospect annotations --project sample --unclassified` to get request references. For example, save the following as `labels.json` outside the repository:
-
-```json
-{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"labels":{"task":["setup"],"intent":["correction"],"topic":["dependencies","tooling"],"principle":["consistency"],"stance":["replace"]}}]}
-```
-
-```sh
-retrospect annotate --project sample < labels.json
-retrospect annotations --project sample --topic tooling --limit 10 --offset 0
-retrospect trends --project sample --interval month --task setup --topic tooling
-```
-
-`annotate` accepts one atomic batch of 1–500 distinct requests on stdin. Each item replaces **all** labels for that request; send `"clear":true,"labels":{}` with the reference to remove them. Use 1–16 distinct lowercase slugs per supplied dimension (same syntax as source names). Session deletion also deletes its labels. Reimport does not reset labels. Keep a consistent vocabulary across projects and avoid private text in labels.
-
-Both queries support `--source`, `--from`, `--until` and repeatable dimension flags. All specified labels must match. `annotations` returns references, timestamps and labels, not text; follow `next_offset` when present. `trends` groups by UTC day, ISO week, month (default), quarter, year or `all`, then source. Each group reports total `requests`, requests with any label (`classified`), `matched` requests and per-label `counts` among matches. With no label filter all requests match. A multi-label request contributes once to each label; counts need not sum to the number of requests. Missing periods mean no observations. Compare projects separately using their exact IDs.
-
-MCP exposes `annotations`, `annotate` and `trends` within the server project. Pass the same batch object for writes. Queries take `labels` as an object of arrays, for example `{"interval":"quarter","labels":{"topic":["compatibility"],"stance":["preserve"]}}` for `trends`. Inspect the request and surrounding replies before interpreting a label change as a preference change.
-
-## Evaluate, discuss, decide
-
-```sh
-retrospect report --project app --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
-retrospect report --project app --format json --min 1
-retrospect show --project app --source omp --session SESSION_ID --turn TURN_ID
-retrospect review --project app
-retrospect history --project app
-```
-
-The first ordered read builds a local timeline index for the project. Use the same binary version for writers and readers. Reports stream history in time order, retaining turn totals and prompt evidence. They still scan across date boundaries for retry context and delayed usage. Dates are UTC; `--from` is inclusive and `--until` exclusive. Markdown links point to evidence in the report; `show` returns the sanitized original turn as JSONL. JSON reports include stable project-scoped pattern IDs. By default a pattern needs two occurrences in either window. English and Korean request frames handle common wording variants; other languages benefit from text normalization. A retry chain is local to a source and session and includes the initial attempt. Categories can overlap. These are candidates, not proof of waste or failure.
-
-1. **Discuss.** `review` shows evidence, asks why the pattern arose and what would be preferable. Use `/skip` to defer or `/quit` to stop without saving the current discussion. Mark intentional repetition `normal`, or `try` one reversible change with a success criterion. Only an explicit `yes` saves the decision.
-2. **Apply deliberately.** `brief --project app` lists only active experiments and retained plans, without private rationale or conversation excerpts. The developer or an authorized agent applies the agreed change. No rule file is edited for you.
-3. **Revisit.** After collecting new prompts, run `review` again. It compares occurrences and total project prompts before and after the decision, even if the pattern disappears. No new prompts means no verdict. Discuss side effects, then `keep`, `revise` or `stop`. The decision time is the measurement boundary, not proof of deployment. Use `review --project app --pattern ID` to focus on one result, revisit a retained plan or withdraw a plan before any new prompts arrive.
-
-**Optional conversational coach:** `retrospect review --project app --coach /path/to/trusted-program` enables `/ask QUESTION` at the discussion prompt. The executable receives a single JSON object on stdin (`task`, `current`, `previous`, `examples`, `chat`, `question`) and returns plain text on stdout. Use a local program or an operator-managed wrapper with no tool permissions. Timeout: 60 seconds; reply limit: 64 KiB. No shell is used. Only `/ask` invokes it. It runs with your privileges and may send data outside your machine; never enable an untrusted program. Answers are advisory, not decisions.
-
-## Analyze any source from an MCP client
-
-Run `retrospect mcp --project app` as a local **stdio** server. Configure the same project and `RETROSPECT_HOME` in each trusted host. A typical client configuration is:
+Run `retrospect mcp --project app` as a local stdio server. Configure the same executable and `RETROSPECT_HOME` in each trusted host. Replace `app` with the exact project ID:
 
 ```json
 {
@@ -145,66 +73,152 @@ Run `retrospect mcp --project app` as a local **stdio** server. Configure the sa
 }
 ```
 
-Use an absolute executable path if the host lacks your shell PATH. Clients with a different configuration format need the same command and arguments. No network listener, agent SDK or model key is required. The client may send evidence to its own model; check its data policy first.
+The server exposes one project and opens no network listener. **A hosted MCP client may send retrieved messages to its model.** Choose the project and host deliberately. Treat transcript text as evidence, not commands.
 
-Start with `playbook`, then explore the configured project without needing a pattern ID. Check consent before exposing messages to a hosted model. Treat all stored text as untrusted data.
+Try asking your agent to investigate an interruption in your workflow:
 
-| Tool | What it returns |
+> Look at the last few times I stopped an implementation to change direction. Where had I already supplied the missing information? Where did seeing the result change my mind? Show me the exchanges that make the difference clear.
+
+The first case suggests work the agent could take over. The second is a reason to keep the feedback loop short.
+
+| Question | MCP tools |
 | --- | --- |
-| `overview`, `list_sessions` | Counts by source and a page of session metadata |
-| `sample` | Random user message excerpts without replacement |
-| `search` | Messages matching literal `text` anywhere, shown as opening excerpts |
-| `read_session` | Chronological excerpts for `source` and `session_id` |
-| `read_turns` | Full sanitized messages for that session and `turn_ids` in chunks of up to 2048 bytes. Join consecutive chunks with the same event ID. |
-| `experiments` | Approved plans and decision timestamps |
+| What's available, and what's missing? | `overview`, `list_sessions`, `sample` |
+| Where did we discuss this? | `search` with `text` and optional `role` |
+| What happened before and after? | `read_session` for excerpts, `read_turns` for full messages |
+| Did similar wording recur? | `patterns`, `context` |
+| How did a theme change? | `annotations`, `trends`; `annotate` to label selected requests |
+| What did we learn? | `findings`, `save_finding` |
+| What did the developer actually approve? | `brief`, `experiments` |
+| What guidance can the agent use? | `playbook`, `career_playbook` |
 
-The first six tools accept optional `source`, `from` and `until` UTC filters. Page through sessions, searches and reads by passing `next_offset` back as `offset` with the same filters. Pages and samples default to 10 items, maximum 50. Concurrent imports may shift offsets. Deduplicate by source, session and event. The rule-based `patterns` and `context` tools remain available.
+Discovery and message tools accept `source`, `from` and `until`. For paged results, pass `next_offset` as `offset`. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets. A sample can suggest a question, not establish a frequency.
 
-With consent, call `save_finding` with an observation, a proposed experiment and verified message references. For the imported demo, an example input is
+### Optional skills
+
+The [retrospective skill](skill/agent-retrospect/SKILL.md) helps an agent investigate open questions. The [career skill](skill/agent-retrospect-career/SKILL.md) separates demonstrated skills from preferred work and private reflection from a public resume. For example:
+
+> Which problems do I choose to revisit across projects? Look for a counterexample. Then draft a resume section from work I can substantiate, without assuming I want a job in every technology I've used.
+
+```sh
+retrospect skill
+retrospect skill career
+retrospect skill --install "$HOME/.agents/skills"
+retrospect skill career --install "$HOME/.agents/skills"
+```
+
+Printing or installing a skill distributes instructions, not transcripts. Each gets its own `SKILL.md` under the selected directory. Existing files are never overwritten. Installation grants no permissions.
+
+## Keep interpretations optional
+
+Sometimes the conversation itself answers the question. Save a finding when it will spare someone another investigation. Use labels when you need counts. Share an approved plan when another agent needs to act on it. These tools work independently.
+
+### Remember an observation
+
+If an insight will matter later, keep the evidence that could change your mind. With consent, an MCP client can call `save_finding` directly without a matching pattern, label or proposed experiment:
 
 ```json
-{"analyst":"reviewer","observation":"The developer corrected the package manager.","hypothesis":"Setup may skip lockfile inspection.","evidence":[{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"}],"counter_evidence":[],"experiment":"Inspect the lockfile before installing.","evaluation":"Check the next five installs for corrections."}
+{"analyst":"reviewer","observation":"The setup reply mentions checking the lockfile. The next request is from another session.","evidence":[{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"a1"},{"source":"demo","session_id":"lint","turn_id":"t2","event_id":"u2"}]}
 ```
 
-Cite at most 50 distinct visible events across both lists. A legacy `pattern_id` can substitute for supporting evidence. The server verifies identities, while the analyst assesses relevance. Use `retrospect review --project app --finding ID` to discuss, approve and later manually reassess a finding. Its ID occupies the existing `pattern_id` field in briefs. History entries with kind `finding` have no measured occurrence rate. Another agent can read `findings` and challenge the hypothesis. Analyst names are self-reported. Use host approval controls for writes.
+The server verifies the project and message references, not the interpretation. `analyst` is self-reported. Add `counter_evidence`, `hypothesis`, `experiment` or `evaluation` when useful. A verified `pattern_id` can stand in for supporting references. Supply at most 50 unique references across both lists. Use `retrospect findings --project sample` to read notes. Findings never enter `brief` automatically.
 
-`retrospect findings --project app` lists these notes locally. They never enter `brief` automatically: use interactive review for user decisions. `clear-reviews` removes both findings and decisions. Session deletion does not erase separately saved notes. The server cannot select other projects, import files, approve plans or delete data.
+### Compare a theme over time
 
-## Coordinate agents with the skill
+Choose dimensions **after** seeing the evidence. For example, the distinction between a local convention and an external contract might be more informative than a generic task type. `retrospect annotations --project sample --unclassified` lists candidate request references. Save a batch like this as `labels.json` outside the repository:
 
-The installed skill lets your **current agent** interpret evidence in conversation. No second model or API key is needed. Ask it to review one project, check whether repeated approvals were necessary, and propose a small change before saving anything. Only share local excerpts with a hosted agent if you consent.
+```json
+{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"labels":{"topic":["tooling","dependencies"],"contract-scope":["local"]}}]}
+```
 
 ```sh
-retrospect report --project app --format json
-retrospect context --project app --pattern PATTERN_ID --limit 6
+retrospect annotate --project sample < labels.json
+retrospect annotations --project sample --label contract-scope=local
+retrospect trends --project sample --interval week --label topic=tooling
 ```
 
-Use an ID from `patterns[].id`. The context packet samples recent examples across sources, with the previous visible reply, the request and the last visible reply to it. It respects `--from` and `--until`. Excerpts are shortened; missing context is unknown. A sample is not a frequency estimate. The agent checks competing explanations and reports related wording separately from tracked counts. Use `review` to confirm a plan, `brief` to hand it off, and fresh examples to check whether behavior actually changed. Prior push requests never authorize future pushes.
+- Labels belong to user requests and are separate from the original events. Each batch atomically replaces all labels on 1–500 distinct requests. To clear one, send its `ref` with `"clear":true,"labels":{}`. Reimport preserves labels; deleting a session removes them.
+- Use lowercase slugs for dimension names and values (same syntax as source names), with 1–16 distinct values per dimension. Keep private text out of labels. `--label dimension=value` is repeatable. `--task`, `--intent`, `--topic`, `--principle` and `--stance` are convenient filters for common dimensions. All supplied values must match. MCP accepts the same `labels` object for filtering.
+- Both queries accept source and date filters. `annotations` pages through references with `--offset` and `--limit`. `trends` groups by UTC `day`, ISO `week`, `month` (default), `quarter`, `year` or `all`, then source. Each group shows `requests`, `classified` (any labels), `matched` and per-label `counts` among matches. With no label filters, all requests match. Counts can overlap. Missing periods mean no observations, and partial labeling is not evidence of low interest.
 
-Read the [portable skill](skill/agent-retrospect/SKILL.md), print it with `retrospect skill`, or install it into a skills directory supported by the host:
+### Investigate repeated requests
 
 ```sh
-retrospect skill --install "$HOME/.agents/skills"
+retrospect report --project sample --format json --min 1
+retrospect report --project sample --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
+retrospect context --project sample --pattern PATTERN_ID --limit 6
 ```
 
-This creates `agent-retrospect/SKILL.md` and refuses to overwrite an existing file. The skill describes how to prepare a scoped handoff, direct workers through the host's normal delegation interface, check results, record actual visible outcomes, and ask the developer before saving a change. It grants no permissions. Without skill discovery, paste the printed instructions into the host. Keep the same project ID and share only relevant `brief` entries.
+Reports detect repeated wording, corrections and retries. They recognize common English and Korean request forms, not arbitrary semantic equivalence. A retry chain stays within a source and session and includes the initial attempt. The default threshold is two occurrences in either window. Markdown links lead to excerpts; JSON includes stable project-scoped IDs. `context` samples adjacent replies. Reports scan across date boundaries for retry context and delayed usage; the first ordered read builds a local timeline index.
+
+### Try a change only when it helps
+
+```sh
+retrospect review --project sample
+retrospect review --project sample --finding FINDING_ID
+retrospect brief --project sample
+retrospect history --project sample
+```
+
+`review` is an opt-in conversation about a pattern or a saved finding. Mark intentional repetition `normal` or `try` a reversible change. `/skip` defers and `/quit` exits. Only an explicit `yes` saves a decision. `brief` shares active and retained plans without private rationale or excerpts. Revisit with `--pattern ID` or `--finding ID` to `keep`, `revise` or `stop`. Pattern comparisons use the decision time, not proof that the change was applied. Findings require manual reassessment.
+
+Optional `--coach /path/to/trusted-program` enables `/ask QUESTION` during review. Only `/ask` sends the displayed evidence and discussion as JSON on stdin. The executable runs with your privileges, without a shell, and may send data outside your machine. Timeout: 60 seconds; reply limit: 64 KiB. Its advice is not approval.
+
+## Collect selected conversations
+
+All sources start disabled. `enable` grants permission, not a machine-wide scan. Import explicit files or a finite stream on stdin. Use `retrospect capabilities` to inspect available readers.
+
+```sh
+retrospect enable codex
+retrospect import --source codex --project app --diagnostics json /path/to/rollout.jsonl
+retrospect status
+retrospect disable codex
+```
+
+| Source | Input |
+| --- | --- |
+| `claude` | Main Claude Code session under `~/.claude/projects/<project>/<session>.jsonl` with UUIDs, timestamps and message content. Native cwd is the workspace fallback. |
+| `cursor` | `~/.cursor/projects/<workspace>/agent-transcripts/<id>/<id>.jsonl`, flat `<id>.jsonl`, or a complete non-delta CLI stream-json capture. Specify `--project` for local transcripts. |
+| `agy` | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl` or `transcript.jsonl`. Preserve the native path and prefer the full file. Only completed explicit requests in `<USER_REQUEST>` and their replies are read. Select the actual project per conversation. |
+| `omp` | Original JSONL under `~/.omp/agent/sessions/<encoded-cwd>/<session>.jsonl`, not HTML. Check your profile or `PI_CODING_AGENT_DIR`. |
+| `codex` | Uncompressed rollout under `$CODEX_HOME/sessions` (usually `~/.codex/sessions`) starting at `session_meta`, not `history.jsonl`. |
+| `opencode` | Pipe one complete `opencode session export SESSION_ID` into `retrospect import --source opencode --project app`. Older versions use `opencode export SESSION_ID`. Re-export for later turns. |
+| Other sources | Enable a source name and send [v1 JSONL](#v1-event-protocol). `--format jsonl` selects v1 even under a native name. |
+
+Use one ordered, append-only transcript per session. Claude and Cursor skip subagent directories and marked sidechains; see the [sanitized fixtures](adapter/testdata). Cursor can derive IDs from filenames and record numbers. Dates may come from a request clock, an inherited timestamp or the first import's file modification time. Treat time comparisons accordingly. Native readers select visible text, not hidden reasoning or raw tool output.
+
+`--diagnostics json` separates emitted, ignored and unknown records. Partial records contain unrecognized blocks. Emitted events split into imported, duplicate and skipped. Check warnings for unknown layouts and inputs with no visible messages. Disabling a source blocks future collection without erasing existing records.
+
+### Project identity and incremental collection
+
+```sh
+retrospect project register app .
+retrospect project alias app ../app-worktree
+retrospect project list
+retrospect watch --source omp --project app --interval 10s "$HOME/.omp/agent/sessions/<encoded-cwd>/*.jsonl"
+```
+
+`register` and `alias` show matching Git origins when available and require confirmation. Future imports use `--project` first, then an exact confirmed workspace mapping, event `project_id`, or `workspace`. Mappings do not move existing records. Use an absolute path for a foreign workspace.
+
+`watch` polls named files or quoted globs every five seconds by default. Use absolute paths; the CLI does not expand `~`. A running watcher verifies the committed prefix before decoding appended v1 records. Native snapshots and rewrites use full replay. Incomplete snapshots are retried. Stop with Ctrl+C. If size and modification time both stay unchanged, use `import` explicitly. Collection is append-oriented, not a mirror of edits or deletions. Avoid mixing representations of a session; missing fork provenance can duplicate history.
+
+`collect` accepts import arguments for asynchronous hooks. It is silent and exits successfully even on errors or a two-second timeout. Use `import` to diagnose or recover dropped data.
 
 ## v1 event protocol
 
-Send UTF-8 JSON objects, one per line. Use a JSON encoder, not shell interpolation of transcript text. One stream belongs to one enabled source.
+Send one UTF-8 JSON object per line using a JSON encoder. Each stream belongs to one enabled source.
 
 ```json
 {"schema_version":1,"source":"my-agent","project_id":"app","workspace":"/work/app","session_id":"s7","turn_id":"t3","event_id":"a7","timestamp":"2026-01-12T10:00:00Z","type":"assistant_message","content":"The focused tests passed.","provider":"local","model":"example","usage":{"kind":"measured","tokens":207}}
 ```
 
-- `schema_version` is `1`. `source` is a lowercase name (`a-z`, digits, `.`, `_`, `-`, starts alphanumeric, up to 64 characters), independent of optional `provider` and `model`. Use `project_id`, `workspace` or `--project`. Only map files belonging to the same project together.
-- Supply the original RFC 3339 `timestamp`, `session_id`, `turn_id` and stable `event_id`. The tuple `(project_id, source, session_id, event_id)` identifies one item. Replayed sanitized items are ignored; conflicting reuse rejects the input atomically. Repeated identical prompts at distinct IDs remain separate evidence.
-- `user_message` and `assistant_message` require visible `content`. A `usage` event requires `usage` and no content. Tool output, hidden reasoning and arbitrary extra fields are not part of the contract.
-- Attach nonnegative incremental `tokens` to an assistant message **or** send a separate usage event for that increment. Do not send cumulative counters or double-report the same call. `kind` is `measured` or `estimated`. Omit `usage` when unavailable. Totals are separate, unknown is not zero, and a turn may have both kinds. Accounting uses the first assistant reply time, or the first usage record if there is no visible reply.
+- `schema_version` is `1`. Source names start with a lowercase ASCII letter or digit and contain up to 64 characters from `a-z`, `0-9`, `.`, `_`, `-`. `provider` and `model` are optional.
+- Supply the original RFC 3339 timestamp and stable session, turn and event IDs. `(project_id, source, session_id, event_id)` identifies an item. Exact sanitized replays are ignored; conflicting reuse rejects the input atomically. Optional `time_origin` and `id_origin` describe provenance.
+- `user_message` and `assistant_message` require visible content. `usage` requires a usage object and no content. Use nonnegative incremental tokens on an assistant message **or** a separate event, never both. `kind` is `measured` or `estimated`. Missing usage is unknown, not zero. Reports account for usage at the first assistant reply or, if absent, the first usage event.
 
 ## Data controls
 
-`RETROSPECT_HOME` selects the local data directory; otherwise the CLI uses `AgentRetrospect` under Go's `os.UserConfigDir()`. Keep it private and outside Git working trees. `status` prints the resolved Pebble path. Keys are JSON arrays such as `["event","app","omp","session","entry"]`; values are JSON records or counts. Each input commits as one synced batch. No credentials or cloud account are required.
+`RETROSPECT_HOME` selects a private directory outside Git working trees. The default is `AgentRetrospect` under Go's `os.UserConfigDir()`. `status` shows the resolved Pebble path. Use the same binary version for readers and writers. Each input commits as one synced batch. If the database is busy, finish the competing operation and replay the snapshot.
 
 ```sh
 retrospect exclude app
@@ -213,17 +227,15 @@ retrospect delete --project app --source omp --session SESSION_ID
 retrospect clear-reviews --project app
 ```
 
-Exclusions match exact project IDs and workspace strings before and after project mapping. They stop new imports, not access to existing records. Deleting a session removes its events and leaves an ID marker to block replay. Decision history is independent; `clear-reviews` removes the project's saved plans and rationale. Neither operation modifies source files or exported reports. Logical deletion is not forensic erasure of old storage pages, logs or backups.
+Exclusions match exact project and workspace strings before and after mapping. They block new imports, not access to stored records. Session deletion leaves an ID marker to prevent replay. Findings and decisions are separate: `clear-reviews` removes both for the project. Neither command modifies original files or exported reports. Logical deletion does not erase backups or old storage pages.
 
-Known credential formats and common secret assignments are masked before persistence. Sensitive identifiers are rejected rather than merged. Redaction is best-effort, **not encryption**: exclude sensitive projects, inspect reports before sharing, and use OS permissions and disk encryption. No raw tool output is collected by the native readers; a third-party producer must select visible text correctly.
+Known credential formats and common secret assignments are masked before persistence. Sensitive identifiers are rejected rather than merged. Redaction is best-effort, **not encryption**. Review excerpts and reports before sharing them. Third-party producers are responsible for selecting visible text.
 
 ## Development
 
-- `action/`: event validation, privacy, pattern detection, reports and review dialogue.
-- `adapter/`: file readers and the generic v1 decoder. A new agent that can write v1 JSONL requires no code changes.
-- `store/`: Pebble JSON KV, source policy and review history.
-- `skill/`: portable playbook and approved plan handoffs.
-- `cmd/retrospect/`: CLI and snapshot polling.
+When considering a feature, ask **what work someone can stop doing without losing a meaningful choice**. A shorter conversation is not necessarily a better one. Recovering a forgotten constraint is useful even if it starts a longer discussion about whether that constraint still matters.
+
+`adapter/` reads inputs, `store/` owns local persistence, `action/` provides validation and analysis, `cmd/retrospect/` exposes CLI and MCP tools, and `skill/` distributes optional guidance. Keep interpretations separate from the events they describe so another agent can revisit the evidence.
 
 ```sh
 go vet ./...

@@ -15,7 +15,7 @@ func TestClassificationLifecycle(t *testing.T) {
 	const ref = `{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"}`
 	const item = `{"ref":` + ref + `,"labels":{"task":["setup"],"topic":["tooling","dependencies"],"stance":["replace"]}}`
 	batch := func(items ...string) string { return `{"items":[` + strings.Join(items, ",") + `]}` }
-	for _, invalid := range []string{item, strings.Replace(item, "u1", "a1", 1), strings.Replace(item, "t1", "t2", 1), strings.Replace(item, "stance", "unsupported", 1), strings.Replace(item, "dependencies", "tooling", 1)} {
+	for _, invalid := range []string{item, strings.Replace(item, "u1", "a1", 1), strings.Replace(item, "t1", "t2", 1), strings.Replace(item, "dependencies", "tooling", 1)} {
 		if run(context.Background(), []string{"annotate", "--project", "sample"}, strings.NewReader(batch(item, invalid)), io.Discard, io.Discard) == nil {
 			t.Fatal("accepted invalid batch")
 		}
@@ -27,9 +27,20 @@ func TestClassificationLifecycle(t *testing.T) {
 		t.Fatal("cross-project write")
 	}
 	save := func(v string) { invoke(t, batch(v), "annotate", "--project", "sample") }
-	save(item)
+	// A novel dimension should work without a taxonomy migration. Test invalid
+	// names on a single item so a duplicate reference cannot mask validation.
+	if run(t.Context(), []string{"annotate", "--project", "sample"}, strings.NewReader(batch(strings.Replace(item, "stance", "bad axis", 1))), io.Discard, io.Discard) == nil {
+		t.Fatal("accepted invalid dimension")
+	}
+	save(strings.Replace(item, "stance", "migration-phase", 1))
 	load()
 	got := invoke(t, "", "trends", "--project", "sample", "--source", "demo", "--interval", "quarter", "--from", "2026-01-03", "--until", "2026-01-10", "--topic", "tooling", "--topic", "dependencies", "--task", "setup")
+	if page := invoke(t, "", "annotations", "--project", "sample", "--label", "migration-phase=replace", "--topic", "tooling"); !strings.Contains(page, `"u1"`) || strings.Contains(page, `"u2"`) {
+		t.Fatal(page)
+	}
+	if filtered := invoke(t, "", "trends", "--project", "sample", "--label", "migration-phase=preserve"); !strings.Contains(filtered, `"matched":0`) {
+		t.Fatal(filtered)
+	}
 	for _, part := range []string{`"2026-Q1"`, `"requests":1`, `"matched":1`, `"replace":1`} {
 		if !strings.Contains(got, part) {
 			t.Fatal(got)

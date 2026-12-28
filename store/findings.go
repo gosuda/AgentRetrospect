@@ -28,13 +28,13 @@ type Finding struct {
 	Pattern         string     `json:"pattern_id,omitempty"`
 	Analyst         string     `json:"analyst"`
 	Observation     string     `json:"observation"`
-	Experiment      string     `json:"experiment"`
+	Experiment      string     `json:"experiment,omitempty"`
 	At              time.Time  `json:"recorded_at"`
 }
 
 func (s Store) SaveFinding(project string, f Finding) (Finding, error) {
-	if !action.ValidID(project) || (f.Pattern != "" && !action.ValidID(f.Pattern)) || !action.ValidID(f.Analyst) || strings.TrimSpace(f.Observation) == "" || strings.TrimSpace(f.Experiment) == "" || len(f.Observation)+len(f.Experiment)+len(f.Hypothesis)+len(f.Evaluation) > 8192 {
-		return Finding{}, errors.New("provide analyst, observation and experiment with valid identifiers (8192 bytes combined)")
+	if !action.ValidID(project) || (f.Pattern != "" && !action.ValidID(f.Pattern)) || !action.ValidID(f.Analyst) || strings.TrimSpace(f.Observation) == "" || len(f.Observation)+len(f.Experiment)+len(f.Hypothesis)+len(f.Evaluation) > 8192 {
+		return Finding{}, errors.New("provide analyst and observation with valid identifiers (8192 bytes combined)")
 	}
 	if f.Pattern == "" && len(f.Evidence) == 0 || len(f.Evidence)+len(f.CounterEvidence) > 50 {
 		return Finding{}, errors.New("provide supporting evidence or a pattern ID and at most 50 total references")

@@ -21,7 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const help = `retrospect: local, cross-agent workflow reviews
+const help = `retrospect: explore local conversation history with your agent
 
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
@@ -29,14 +29,17 @@ const help = `retrospect: local, cross-agent workflow reviews
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
+  explore --project ID [--text TEXT] [--role user|assistant] [--source NAME]
+          [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID                    serve project tools on stdio
   findings --project ID               read unapproved agent observations
   annotate --project ID               replace request labels from a JSON batch on stdin
   annotations --project ID [--unclassified] [--offset N --limit N]
   trends --project ID [--interval day|week|month|quarter|year|all]
       annotations and trends: [--source NAME --from DATE --until DATE]
-      [--task NAME --intent NAME --topic NAME --principle NAME --stance NAME]
+      [--label DIMENSION=VALUE ...]
   skill [--install DIR]               print or install the portable agent skill
+  skill career [--install DIR]        print or install the optional career and resume skill
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
@@ -82,14 +85,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return err
 	}
 	if args[0] == "skill" {
-		if len(args) == 1 {
-			_, err := io.WriteString(out, skill.Instructions)
+		instructions, install := skill.Instructions, skill.Install
+		args = args[1:]
+		if len(args) > 0 && args[0] == "career" {
+			instructions, install = skill.CareerInstructions, skill.InstallCareer
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			_, err := io.WriteString(out, instructions)
 			return err
 		}
-		if len(args) == 3 && args[1] == "--install" {
-			return skill.Install(args[2])
+		if len(args) == 2 && args[0] == "--install" {
+			return install(args[1])
 		}
-		return errors.New("usage: retrospect skill [--install DIR]")
+		return errors.New("usage: retrospect skill [career] [--install DIR]")
 	}
 	if args[0] == "capabilities" {
 		if len(args) != 1 {
@@ -115,6 +124,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "explore":
+		return exploreCommand(db, args, out, diagnostics)
 	case "annotate", "annotations", "trends":
 		return classificationCommand(db, command, args, in, out, diagnostics)
 	case "status":
@@ -245,7 +256,16 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		for _, f := range notes {
 			if f.ID == finding {
 				pattern = f.ID
-				summary = fmt.Sprintf("%s - %s | Hypothesis: %s | Proposed experiment: %s | Evaluation: %s", f.Analyst, f.Observation, f.Hypothesis, f.Experiment, f.Evaluation)
+				summary = f.Analyst + " - " + f.Observation
+				if f.Hypothesis != "" {
+					summary += " | Hypothesis: " + f.Hypothesis
+				}
+				if f.Experiment != "" {
+					summary += " | Proposed experiment: " + f.Experiment
+				}
+				if f.Evaluation != "" {
+					summary += " | Evaluation: " + f.Evaluation
+				}
 				break
 			}
 		}

@@ -73,20 +73,43 @@ func TestMCPHandoff(t *testing.T) {
 	}
 	long := strings.Repeat("한", 900)
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"e","timestamp":"2026-02-01T00:00:00Z","type":"user_message","content":"`+long+`"}`, "import", "--source", "demo")
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	reader := connect("long")
-	var joined string
-	for offset := 0; offset < 2; offset++ {
+	// A match beyond the opening preview must remain readable in both clients.
+	filtered := invoke(t, "", "explore", "--project", "long", "--role", "assistant", "--text", "API.V2")
+	if !strings.Contains(filtered, "api.v2 적용") || filtered != call(reader, "search", map[string]any{"text": "API.V2", "role": "assistant"})+"\n" {
+		t.Fatal(filtered)
+	}
+	if got := invoke(t, "", "explore", "--project", "long", "--role", "user", "--text", "api.v2"); !strings.Contains(got, `"items":[]`) {
+		t.Fatal(got)
+	}
+	joined := map[string]string{}
+	for offset := 0; ; offset++ {
 		var chunk results
 		data := call(reader, "read_turns", map[string]any{"source": "demo", "session_id": "s", "turn_ids": []string{"t"}, "offset": offset, "limit": 1})
-		if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Items) != 1 || (chunk.Next != nil) != (offset == 0) {
+		if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Items) != 1 {
 			t.Fatal(data)
 		}
-		joined += chunk.Items[0].Content
+		joined[chunk.Items[0].ID] += chunk.Items[0].Content
+		if chunk.Next == nil {
+			break
+		}
+		if *chunk.Next != offset+1 {
+			t.Fatal(data)
+		}
 	}
-	if joined != long {
+	if joined["e"] != long || joined["reply"] != long+" api.v2 적용" {
 		t.Fatal("chunk boundary changed message")
 	}
 	ref := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "a1"}
+	observation := call(a, "save_finding", map[string]any{"analyst": "reader", "observation": "The reply mentions the lockfile.", "evidence": []store.EventRef{ref}})
+	var standalone store.Finding
+	if json.Unmarshal([]byte(observation), &standalone) != nil || standalone.ID == "" || call(a, "brief", nil) != "[]" {
+		t.Fatal(observation)
+	}
+	if text := invoke(t, "/skip\n", "review", "--project", "sample", "--finding", standalone.ID); !strings.Contains(text, standalone.Observation) || strings.Contains(text, "Proposed experiment:") {
+		t.Fatal(text)
+	}
 	note := map[string]any{"analyst": "observer", "observation": "checked lockfile", "experiment": "try earlier", "evidence": []store.EventRef{ref}, "hypothesis": "password=hiddenValue"}
 	invalid := func(c *mcp.ClientSession) {
 		r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "save_finding", Arguments: note})

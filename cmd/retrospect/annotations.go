@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gosuda/AgentRetrospect/action"
@@ -162,7 +163,7 @@ func (b annotationBatch) save(db store.Store, project string) (any, error) {
 }
 
 func classificationTools(s *mcp.Server, db store.Store, project string) {
-	register(s, "annotate", "With consent, atomically replace user request labels (task, intent, topic, principle, stance; arrays of lowercase slugs). Use clear:true with empty labels to remove. Not a decision.", func(b annotationBatch) (any, error) { return b.save(db, project) })
+	register(s, "annotate", "With consent, replace request labels. Choose dimensions relevant to the question; each maps to an array of lowercase slugs. Use clear:true with empty labels to remove. Not a decision.", func(b annotationBatch) (any, error) { return b.save(db, project) })
 	register(s, "annotations", "Page user request references and labels. Require all supplied labels; unclassified selects requests without labels.", func(q annotationQuery) (any, error) { return q.list(db, project) })
 	register(s, "trends", "Count requests, classification coverage and matches per UTC period and source. Label counts cover matches only. Interval: day, week, month (default), quarter, year or all.", func(q trendQuery) (any, error) { return q.trends(db, project) })
 }
@@ -174,16 +175,21 @@ func classificationCommand(db store.Store, command string, args []string, in io.
 	var q annotationQuery
 	var interval string
 	if command != "annotate" {
-		f.StringVar(&q.Source, "source", "", "agent source")
-		f.StringVar(&q.From, "from", "", "inclusive UTC date")
-		f.StringVar(&q.Until, "until", "", "exclusive UTC date")
+		q.scope.flags(f)
 		q.Labels = store.Labels{}
 		for _, axis := range []string{"task", "intent", "topic", "principle", "stance"} {
 			f.Func(axis, "required label (repeatable)", func(v string) error { q.Labels[axis] = append(q.Labels[axis], v); return nil })
 		}
+		f.Func("label", "required dimension=value (repeatable)", func(v string) error {
+			axis, value, ok := strings.Cut(v, "=")
+			if !ok {
+				return errors.New("expected dimension=value")
+			}
+			q.Labels[axis] = append(q.Labels[axis], value)
+			return nil
+		})
 		if command == "annotations" {
-			f.IntVar(&q.Offset, "offset", 0, "skip matches")
-			f.IntVar(&q.Limit, "limit", 10, "page size (1-50)")
+			q.page.flags(f)
 			f.BoolVar(&q.Unclassified, "unclassified", false, "only unlabelled requests")
 		} else {
 			f.StringVar(&interval, "interval", "month", "day, week, month, quarter, year or all")

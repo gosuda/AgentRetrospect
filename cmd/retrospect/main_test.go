@@ -24,6 +24,33 @@ func invoke(t *testing.T, input string, args ...string) string {
 	return out.String()
 }
 
+func TestCareerSkillCoexistsWithLocalReviewSkill(t *testing.T) {
+	root := t.TempDir()
+	invoke(t, "", "skill", "--install", root)
+	review := filepath.Join(root, "agent-retrospect", "SKILL.md")
+	if err := os.WriteFile(review, []byte("local edits"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"skill", "career", "--install", root}
+	invoke(t, "", args...)
+	path := filepath.Join(root, "agent-retrospect-career", "SKILL.md")
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != invoke(t, "", "skill", "career") || string(got) == invoke(t, "", "skill") {
+		t.Fatalf("wrong playbook installed: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("private edits"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected overwrite refusal, got %v", err)
+	}
+	for file, want := range map[string]string{review: "local edits", path: "private edits"} {
+		if data, err := os.ReadFile(file); err != nil || string(data) != want {
+			t.Fatalf("local changes lost in %s: %v", file, err)
+		}
+	}
+}
+
 func TestNativeReplayAndCrossAgentReview(t *testing.T) {
 	t.Setenv("RETROSPECT_HOME", t.TempDir())
 	dir := t.TempDir()

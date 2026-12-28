@@ -15,10 +15,8 @@ type Labels map[string][]string
 
 func (l Labels) Validate() error {
 	for axis, values := range l {
-		switch axis {
-		case "task", "intent", "topic", "principle", "stance":
-		default:
-			return fmt.Errorf("unknown classification dimension %q", axis)
+		if !action.ValidSource(axis) {
+			return errors.New("use lowercase slug names for dimensions")
 		}
 		if len(values) == 0 || len(values) > 16 {
 			return errors.New("use 1-16 labels per dimension")
