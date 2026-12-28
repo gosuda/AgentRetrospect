@@ -16,6 +16,10 @@ When MCP is available, use the following discovery workflow after establishing s
 3. Explain uncertainty and alternatives to the developer. With explicit consent call `save_finding` with analyst, observation, hypothesis, experiment, evaluation, evidence and counter_evidence. Cite source, session_id, turn_id and event_id for every reference. Never copy raw conversations into notes. A pattern ID is optional.
 4. For a finding use `retrospect review --project PROJECT --finding ID` with the returned id and the actual user's responses. Only confirmed plans enter brief. Revisit with the same command after inspecting fresh messages since the decision time. Compare the agreed success criterion manually. Skip the pattern-specific instructions below for these findings.
 
+### Classifying user requests
+
+Use `annotations` with `unclassified: true` to find candidates, then `read_turns` and `read_session` to check intent against the prior reply. Reuse existing lowercase labels from `trends`. Distinguish a question about preserving behavior from a decision to preserve it. Omit uncertain dimensions. Only with consent, use `annotate` with `items` containing each exact `ref` and its complete `labels` object (arrays for task, intent, topic, principle or stance). This replaces earlier labels; inspect them first. Do not include excerpts. Compare `trends` by source and interval with the same label filters and check classification coverage. Labels are hypotheses, never approval or authorization.
+
 ## 1. Establish scope
 
 - Agree on a project, agents, tasks and collection boundaries. `retrospect status` lists sources and session metadata; do not paste unrelated projects into chat. Do not enable new sources, change exclusions, send data externally or install anything without the developer's permission.

@@ -90,6 +90,28 @@ retrospect disable my-agent
 
 Disabling a source blocks future ingestion and stops its watcher at the next poll. It does not erase prior records. Check the same `RETROSPECT_HOME` and source in `status` if a collector and the CLI disagree. If the database is busy, finish the competing operation and replay the snapshot.
 
+## Classify requests and compare trends
+
+Annotations are editable interpretations of **user messages**, not edits to the transcript or approved instructions. Project, source and UTC time come from the original event. A person or an agent can assign multiple labels for `task`, `intent`, `topic`, `principle` and `stance`. No model runs automatically.
+
+After importing the sample, use `retrospect annotations --project sample --unclassified` to get request references. For example, save the following as `labels.json` outside the repository:
+
+```json
+{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"labels":{"task":["setup"],"intent":["correction"],"topic":["dependencies","tooling"],"principle":["consistency"],"stance":["replace"]}}]}
+```
+
+```sh
+retrospect annotate --project sample < labels.json
+retrospect annotations --project sample --topic tooling --limit 10 --offset 0
+retrospect trends --project sample --interval month --task setup --topic tooling
+```
+
+`annotate` accepts one atomic batch of 1–500 distinct requests on stdin. Each item replaces **all** labels for that request; send `"clear":true,"labels":{}` with the reference to remove them. Use 1–16 distinct lowercase slugs per supplied dimension (same syntax as source names). Session deletion also deletes its labels. Reimport does not reset labels. Keep a consistent vocabulary across projects and avoid private text in labels.
+
+Both queries support `--source`, `--from`, `--until` and repeatable dimension flags. All specified labels must match. `annotations` returns references, timestamps and labels, not text; follow `next_offset` when present. `trends` groups by UTC day, ISO week, month (default), quarter, year or `all`, then source. Each group reports total `requests`, requests with any label (`classified`), `matched` requests and per-label `counts` among matches. With no label filter all requests match. A multi-label request contributes once to each label; counts need not sum to the number of requests. Missing periods mean no observations. Compare projects separately using their exact IDs.
+
+MCP exposes `annotations`, `annotate` and `trends` within the server project. Pass the same batch object for writes. Queries take `labels` as an object of arrays, for example `{"interval":"quarter","labels":{"topic":["compatibility"],"stance":["preserve"]}}` for `trends`. Inspect the request and surrounding replies before interpreting a label change as a preference change.
+
 ## Evaluate, discuss, decide
 
 ```sh

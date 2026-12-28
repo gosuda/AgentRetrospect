@@ -42,6 +42,17 @@ func TestMCPHandoff(t *testing.T) {
 		return r.Content[0].(*mcp.TextContent).Text
 	}
 	a := connect("sample")
+	labels := map[string][]string{"task": {"setup"}, "topic": {"dependencies", "tooling"}, "intent": {"correction"}}
+	batch := map[string]any{"items": []store.Annotation{{
+		Ref: store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}, Labels: labels,
+	}}}
+	call(a, "annotate", batch)
+	if got := call(a, "trends", map[string]any{"labels": map[string][]string{"topic": {"tooling"}}, "interval": "week"}); !strings.Contains(got, `"2026-W01":{"demo":{"requests":1,"classified":1,"matched":1`) || !strings.Contains(got, `"2026-W02":{"demo":{"requests":1,"classified":0,"matched":0`) {
+		t.Fatal(got)
+	}
+	if got := call(a, "annotations", map[string]any{"unclassified": true}); !strings.Contains(got, `"u2"`) || strings.Contains(got, `"u1"`) {
+		t.Fatal(got)
+	}
 	if got := call(a, "overview", map[string]any{"until": "2026-01-10"}); !strings.Contains(got, `"requests":1`) {
 		t.Fatal(got)
 	}

@@ -31,6 +31,11 @@ const help = `retrospect: local, cross-agent workflow reviews
   status                              show settings and session IDs as JSON
   mcp --project ID                    serve project tools on stdio
   findings --project ID               read unapproved agent observations
+  annotate --project ID               replace request labels from a JSON batch on stdin
+  annotations --project ID [--unclassified] [--offset N --limit N]
+  trends --project ID [--interval day|week|month|quarter|year|all]
+      annotations and trends: [--source NAME --from DATE --until DATE]
+      [--task NAME --intent NAME --topic NAME --principle NAME --stance NAME]
   skill [--install DIR]               print or install the portable agent skill
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
@@ -110,6 +115,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "annotate", "annotations", "trends":
+		return classificationCommand(db, command, args, in, out, diagnostics)
 	case "status":
 		if len(args) != 0 {
 			return errors.New("status takes no arguments")

@@ -225,9 +225,11 @@ func (s Store) Delete(project, source, session string) error {
 		}); err != nil {
 			return err
 		}
-		span := bounds("event", project, source, session)
-		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
-			return err
+		for _, prefix := range []string{"event", "annotation"} {
+			span := bounds(prefix, project, source, session)
+			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
+				return err
+			}
 		}
 		return put(b, k, 0)
 	})
