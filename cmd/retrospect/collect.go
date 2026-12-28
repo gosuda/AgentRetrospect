@@ -73,7 +73,7 @@ type stamp struct {
 func (c collector) snapshot(path string, old stamp, next *stamp) error {
 	if c.format != "jsonl" {
 		switch c.source {
-		case "agy", "omp", "codex", "opencode":
+		case "claude", "cursor", "agy", "omp", "codex", "opencode":
 			return c.file(path)
 		}
 	}

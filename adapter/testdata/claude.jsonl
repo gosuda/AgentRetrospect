@@ -1,0 +1,10 @@
+{"type":"user","uuid":"id1","parentUuid":null,"sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":"Use pnpm instead of npm"}}
+{"type":"assistant","uuid":"id2","parentUuid":"id1","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","input":{"text":"private"}},{"type":"text","text":"Done password=fixtureCanary"}]}}
+{"type":"user","uuid":"id3","parentUuid":"id2","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":[{"type":"tool_result","content":"private"}]}}
+{"type":"assistant","uuid":"id4","parentUuid":"id3","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"assistant","content":"Finished"}}
+{"type":"user","uuid":"id5","parentUuid":"id4","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":"private"},"isSidechain":true}
+{"type":"user","uuid":"id6","parentUuid":"id5","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":"private"},"isCompactSummary":true}
+{"type":"user","uuid":"id7","parentUuid":"id6","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":"private"},"isMeta":true}
+{"type":"summary","summary":"private"}
+{"type":"user","uuid":"id8","parentUuid":"id7","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"user","content":[{"type":"text","text":"Use pnpm instead of npm"}]}}
+{"type":"assistant","uuid":"id9","parentUuid":"id8","sessionId":"claude-main","cwd":"/work","timestamp":"2026-07-23T21:20:00Z","message":{"role":"assistant","content":"ok"}}

@@ -40,7 +40,7 @@ const help = `retrospect: local, cross-agent workflow reviews
   clear-reviews --project ID          erase all decisions for this project
   delete --project ID --source NAME --session ID
 
-Native files: agy, omp, codex, opencode. Other sources use v1 JSONL.
+Native files: claude, cursor, agy, omp, codex, opencode. Other sources use v1 JSONL.
 Dates: YYYY-MM-DD UTC; until is exclusive. Data: RETROSPECT_HOME or user config/AgentRetrospect.
 `
 

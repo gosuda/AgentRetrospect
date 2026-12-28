@@ -12,6 +12,8 @@ const (
 // Event identifies one source item, not a delivery attempt. IDs are scoped
 // to (project, source, session). Time is the original occurrence time.
 type Event struct {
+	// FileTime marks a transient fallback during native import only.
+	FileTime  bool      `json:"-"`
 	Version   int       `json:"schema_version"`
 	Source    string    `json:"source"`
 	Project   string    `json:"project_id"`
