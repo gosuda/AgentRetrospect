@@ -77,19 +77,21 @@ var pageFull = errors.New("page full")
 func explore(s *mcp.Server, db store.Store, project string) {
 	register(s, "overview", "Count visible messages, sessions and usage records by source for the selected period.", func(q scope) (any, error) {
 		type counts struct {
-			Sessions int `json:"sessions"`
-			Requests int `json:"requests"`
-			Replies  int `json:"replies"`
-			Usage    int `json:"usage_records"`
+			TimeOrigins map[string]int `json:"time_origins"`
+			Sessions    int            `json:"sessions"`
+			Requests    int            `json:"requests"`
+			Replies     int            `json:"replies"`
+			Usage       int            `json:"usage_records"`
 		}
 		out := map[string]*counts{}
 		seen := map[[2]string]bool{}
 		err := q.walk(db, project, func(e action.Event) error {
 			c := out[e.Source]
 			if c == nil {
-				c = &counts{}
+				c = &counts{TimeOrigins: map[string]int{}}
 				out[e.Source] = c
 			}
+			c.TimeOrigins[e.Clock()]++
 			id := [2]string{e.Source, e.Session}
 			if !seen[id] {
 				seen[id] = true

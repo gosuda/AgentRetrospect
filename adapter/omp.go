@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,9 @@ import (
 
 // OMP reads the session JSONL itself, not a rendered or model-facing transcript.
 func OMP(r io.Reader, emit func(action.Event) error) error {
+	return decodeOMP(r, emit, &Diagnostics{})
+}
+func decodeOMP(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
 	var session, cwd, forkedAt, lastTurn string
 	turns := make(map[string]string)
 	dec := decoder(r)
@@ -37,6 +41,7 @@ func OMP(r io.Reader, emit func(action.Event) error) error {
 		if err != nil {
 			return errors.New("invalid OMP session record")
 		}
+		d.record(!slices.Contains([]string{"title", "session", "message", "compaction", "branch_summary", "model_change", "thinking_level_change", "custom", "custom_message", "label", "session_info"}, entry.Type))
 		switch entry.Type {
 		case "title": // Fixed-width title slot before the session header.
 			continue
@@ -57,6 +62,9 @@ func OMP(r io.Reader, emit func(action.Event) error) error {
 			turn = turns[*entry.ParentID]
 		}
 		m := entry.Message
+		if entry.Type == "message" && !slices.Contains([]string{"user", "assistant", "toolResult", "tool", "system", "custom", "bashExecution"}, m.Role) {
+			d.Unknown++
+		}
 		user := entry.Type == "message" && m.Role == "user" && !m.Synthetic && m.Attribution != "agent" && len(m.ParentIRC) == 0
 		if user {
 			turn = entry.ID

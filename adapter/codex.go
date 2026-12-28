@@ -137,6 +137,11 @@ func (t *codexTurn) add(e action.Event, representation int, emit func(action.Eve
 		}
 		e.Turn = t.fallback
 	}
+	if strings.HasPrefix(e.ID, "record-") {
+		e.IDOrigin = "ordinal"
+	} else if e.Type == action.UsageOnly {
+		e.IDOrigin = "derived"
+	}
 	return emit(e)
 }
 
@@ -148,6 +153,9 @@ func (t *codexTurn) reset() {
 // Codex reads one uncompressed rollout from the beginning. Record numbers are
 // stable across append-only snapshots when the producer supplied no item ID.
 func Codex(r io.Reader, emit func(action.Event) error) error {
+	return decodeCodex(r, emit, &Diagnostics{})
+}
+func decodeCodex(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
 	var meta struct {
 		ID, Cwd      string
 		Provider     string `json:"model_provider"`
@@ -178,6 +186,7 @@ func Codex(r io.Reader, emit func(action.Event) error) error {
 		if err != nil || row.Type == "" || len(row.Payload) == 0 {
 			return fmt.Errorf("invalid Codex rollout at record %d", n)
 		}
+		d.record(false)
 		if n == 1 {
 			if row.Type != "session_meta" || json.Unmarshal(row.Payload, &meta) != nil || meta.ID == "" {
 				return errors.New("expected Codex session_meta with id")
@@ -209,23 +218,45 @@ func Codex(r io.Reader, emit func(action.Event) error) error {
 				return fmt.Errorf("invalid Codex payload at record %d", n)
 			}
 			if row.Type == "response_item" {
-				if meta.Mode != "" || len(row.Metadata) > 0 || tag.Type != "message" || (tag.Role != "user" && tag.Role != "assistant") {
+				if tag.Type != "message" {
+					switch tag.Type {
+					case "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "web_search_call", "local_shell_call", "compaction", "ghost_snapshot", "image_generation_call", "tool_search_call", "tool_search_output":
+					default:
+						d.Unknown++
+					}
+					continue
+				}
+				if tag.Role != "user" && tag.Role != "assistant" && tag.Role != "system" && tag.Role != "developer" {
+					d.Unknown++
+				}
+				if meta.Mode != "" || len(row.Metadata) > 0 || (tag.Role != "user" && tag.Role != "assistant") {
 					continue
 				}
 			} else {
 				switch tag.Type {
 				case "item_completed":
 					if tag.Item.Type != "UserMessage" && tag.Item.Type != "AgentMessage" {
+						switch tag.Item.Type {
+						case "Reasoning", "CommandExecution", "FileChange", "McpToolCall", "WebSearch", "Plan", "ContextCompaction", "ImageGeneration", "CollabAgentToolCall", "DynamicToolCall", "EnteredReviewMode", "ExitedReviewMode":
+						default:
+							d.Unknown++
+						}
 						continue
 					}
 				case "user_message", "agent_message", "token_count", "task_started", "turn_started", "task_complete", "turn_complete", "turn_aborted":
+				case "agent_reasoning", "agent_reasoning_raw_content", "exec_command_begin", "exec_command_end", "patch_apply_begin", "patch_apply_end", "turn_diff", "mcp_tool_call_begin", "mcp_tool_call_end", "context_compacted", "thread_rolled_back":
+					continue
 				default:
+					d.Unknown++
 					continue
 				}
 			}
 			kind = tag.Type
 		case "turn_context", "token_usage_record":
+		case "compacted", "session_meta", "thread_started":
+			continue
 		default:
+			d.Unknown++
 			continue
 		}
 		var p codexPayload
@@ -303,6 +334,9 @@ func Codex(r io.Reader, emit func(action.Event) error) error {
 			}
 			e.Content = m.text(e.Type)
 			if e.Content == "" {
+				if m.Message == "" && len(m.Content) == 0 {
+					d.Unknown++
+				}
 				continue
 			}
 			if m.ID != "" {

@@ -122,6 +122,9 @@ func TestCursorUndatedAppend(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+	if got := invoke(t, "", "report", "--project", "app", "--format", "json"); !strings.Contains(got, `"file_mtime":2`) {
+		t.Fatal(got)
+	}
 	if got := invoke(t, "", "show", "--project", "app", "--source", "cursor", "--session", "flat"); !strings.Contains(got, "1970-01-01T00:01:40Z") {
 		t.Fatal(got)
 	}

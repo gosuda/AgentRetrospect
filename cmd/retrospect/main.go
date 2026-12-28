@@ -7,10 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/gosuda/AgentRetrospect/adapter"
 	"io"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/gosuda/AgentRetrospect/action"
@@ -23,11 +25,14 @@ const help = `retrospect: local, cross-agent workflow reviews
 
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
+  capabilities                        show native readers and v1 JSONL capabilities
+  project register|alias ID PATH      confirm a workspace mapping
+  project list                         list workspace mappings
   status                              show settings and session IDs as JSON
   mcp --project ID                    serve project tools on stdio
   findings --project ID               read unapproved agent observations
   skill [--install DIR]               print or install the portable agent skill
-  import --source NAME [--project ID] [--format jsonl] [FILE ...]
+  import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
@@ -40,7 +45,7 @@ const help = `retrospect: local, cross-agent workflow reviews
   clear-reviews --project ID          erase all decisions for this project
   delete --project ID --source NAME --session ID
 
-Native files: claude, cursor, agy, omp, codex, opencode. Other sources use v1 JSONL.
+Native files: %s. Other sources use v1 JSONL.
 Dates: YYYY-MM-DD UTC; until is exclusive. Data: RETROSPECT_HOME or user config/AgentRetrospect.
 `
 
@@ -68,7 +73,7 @@ func main() {
 
 func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		_, err := io.WriteString(out, help)
+		_, err := fmt.Fprintf(out, help, strings.Join(adapter.Names(), ", "))
 		return err
 	}
 	if args[0] == "skill" {
@@ -81,6 +86,17 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		}
 		return errors.New("usage: retrospect skill [--install DIR]")
 	}
+	if args[0] == "capabilities" {
+		if len(args) != 1 {
+			return errors.New("capabilities takes no arguments")
+		}
+		readers := map[string]adapter.Adapter{}
+		for _, name := range adapter.Names() {
+			readers[name], _ = adapter.Resolve(name, "auto")
+		}
+		readers["jsonl"], _ = adapter.Resolve("", "jsonl")
+		return json.NewEncoder(out).Encode(readers)
+	}
 	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
 	if err != nil {
 		return err
@@ -92,6 +108,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 			return fmt.Errorf("%s expects one name", command)
 		}
 		return db.Configure(command, args[0])
+	case "project":
+		return projectIdentity(ctx, db, args, in, out)
 	case "status":
 		if len(args) != 0 {
 			return errors.New("status takes no arguments")

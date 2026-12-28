@@ -76,6 +76,9 @@ func quantity[N int | int64](n N, name string) string {
 func writeWindow(w io.Writer, label string, period *window) {
 	u := period.Usage
 	fmt.Fprintf(w, "**%s** `%s` to `%s` (exclusive)\n\n", label, bound(period.From), bound(period.Until))
+	for _, origin := range slices.Sorted(maps.Keys(period.TimeOrigins)) {
+		fmt.Fprintf(w, "- Event times (%s): %d\n", md(origin), period.TimeOrigins[origin])
+	}
 	fmt.Fprintf(w, "- Assistant turns: %d\n- Measured: %s\n- Estimated: %s\n- Unknown usage: %s\n\n", u.Turns, tokenLabel(u.Measured), tokenLabel(u.Estimated), quantity(u.UnknownTurns, "turn"))
 }
 

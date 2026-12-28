@@ -52,6 +52,16 @@ func (e *Event) Prepare(source, project string) error {
 	if !ValidID(e.Session) || !ValidID(e.Turn) || !ValidID(e.ID) || e.Time.IsZero() {
 		return errors.New("missing timestamp or invalid session, turn or event ID")
 	}
+	switch e.TimeOrigin {
+	case "", "native", "file_mtime", "request_clock", "inherited", "provided":
+	default:
+		return errors.New("invalid time origin")
+	}
+	switch e.IDOrigin {
+	case "", "native", "ordinal", "derived", "provided":
+	default:
+		return errors.New("invalid ID origin")
+	}
 	e.Time = e.Time.UTC()
 	if e.Usage != nil && (e.Usage.Tokens < 0 || (e.Usage.Kind != "measured" && e.Usage.Kind != "estimated")) {
 		return errors.New("expected nonnegative measured or estimated usage")

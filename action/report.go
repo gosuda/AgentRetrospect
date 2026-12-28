@@ -30,9 +30,10 @@ type Report struct {
 }
 
 type window struct {
-	From  time.Time `json:"from,omitzero"`
-	Until time.Time `json:"until,omitzero"`
-	Usage usage     `json:"usage"`
+	From        time.Time      `json:"from,omitzero"`
+	Until       time.Time      `json:"until,omitzero"`
+	TimeOrigins map[string]int `json:"time_origins"`
+	Usage       usage          `json:"usage"`
 }
 
 func (w *window) contains(t time.Time) bool {
@@ -263,9 +264,11 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 		}
 		var in windows
 		if r.Current.contains(e.Time) {
+			r.Current.countClock(event)
 			in |= inCurrent
 		}
 		if r.Comparison.contains(e.Time) {
+			r.Comparison.countClock(event)
 			in |= inComparison
 		}
 		d.observe(e, in)
@@ -311,4 +314,11 @@ func (r Report) Write(w io.Writer, format string) error {
 		return json.NewEncoder(w).Encode(r)
 	}
 	return r.markdown(w)
+}
+
+func (w *window) countClock(e Event) {
+	if w.TimeOrigins == nil {
+		w.TimeOrigins = map[string]int{}
+	}
+	w.TimeOrigins[e.Clock()]++
 }

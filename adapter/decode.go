@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 
 	"github.com/gosuda/AgentRetrospect/action"
 )
@@ -20,28 +22,87 @@ func decoder(r io.Reader) *json.Decoder {
 	return json.NewDecoder(in)
 }
 
-func Decode(source, format string, r io.Reader, emit func(action.Event) error) error {
-	switch format {
-	case "jsonl":
-		return JSONL(r, emit)
-	case "auto":
-		switch source {
-		case "claude":
-			return Claude(r, emit)
-		case "cursor":
-			return Cursor(r, emit)
-		case "omp":
-			return OMP(r, emit)
-		case "agy":
-			return Agy(r, emit)
-		case "codex":
-			return Codex(r, emit)
-		case "opencode":
-			return OpenCode(r, emit)
-		default:
-			return JSONL(r, emit)
+type DecodeFunc func(io.Reader, func(action.Event) error, *Diagnostics) error
+
+type Adapter struct {
+	Decode     DecodeFunc `json:"-"`
+	Resumable  bool       `json:"incremental"`
+	Timestamps string     `json:"timestamps"`
+	Usage      bool       `json:"usage"`
+	Model      bool       `json:"model"`
+	Branching  bool       `json:"branching"`
+	StableIDs  string     `json:"stable_ids"`
+}
+
+var adapters = map[string]Adapter{
+	"claude":   {Decode: decodeClaude, Timestamps: "native", Model: true, Branching: true, StableIDs: "native"},
+	"cursor":   {Decode: decodeCursor, Timestamps: "mixed", Model: true, StableIDs: "mixed"},
+	"codex":    {Decode: decodeCodex, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "mixed"},
+	"agy":      {Decode: decodeAgy, Timestamps: "native", Usage: true, Model: true, StableIDs: "derived"},
+	"omp":      {Decode: decodeOMP, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
+	"opencode": {Decode: decodeOpenCode, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
+}
+
+func Names() []string { return slices.Sorted(maps.Keys(adapters)) }
+
+func Resolve(source, format string) (Adapter, error) {
+	if format == "auto" {
+		if a, ok := adapters[source]; ok {
+			return a, nil
 		}
-	default:
-		return errors.New("format must be auto or jsonl")
+	} else if format != "jsonl" {
+		return Adapter{}, errors.New("format must be auto or jsonl")
 	}
+	return Adapter{Decode: decodeJSONL, Resumable: true, Timestamps: "provided", Usage: true, Model: true, StableIDs: "provided"}, nil
+}
+
+type Diagnostics struct {
+	Records  int      `json:"records"`
+	Ignored  int      `json:"ignored"`
+	Partial  int      `json:"partial"`
+	Unknown  int      `json:"unknown"`
+	Emitted  int      `json:"emitted"`
+	Warnings []string `json:"warnings"`
+}
+
+func (d *Diagnostics) record(unknown bool) {
+	d.Records++
+	if unknown {
+		d.Unknown++
+	}
+}
+
+func Decode(source, format string, r io.Reader, emit func(action.Event) error) error {
+	_, err := Inspect(source, format, r, emit)
+	return err
+}
+
+func Inspect(source, format string, r io.Reader, emit func(action.Event) error) (Diagnostics, error) {
+	a, err := Resolve(source, format)
+	if err != nil {
+		return Diagnostics{}, err
+	}
+	d := Diagnostics{Warnings: []string{}}
+	messages := 0
+	err = a.Decode(r, func(e action.Event) error {
+		if !a.Resumable && e.TimeOrigin == "" {
+			e.TimeOrigin = "native"
+		}
+		if !a.Resumable && e.IDOrigin == "" {
+			e.IDOrigin = "native"
+		}
+		if e.Type != action.UsageOnly {
+			messages++
+		}
+		d.Emitted++
+		return emit(e)
+	}, &d)
+	d.Ignored = d.Records - d.Unknown - d.Emitted
+	if d.Unknown > 0 || d.Partial > 0 {
+		d.Warnings = append(d.Warnings, "Unrecognized records or message layouts detected")
+	}
+	if messages == 0 && d.Records > 0 {
+		d.Warnings = append(d.Warnings, "No visible messages extracted")
+	}
+	return d, err
 }
