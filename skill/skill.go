@@ -13,12 +13,24 @@ import (
 //go:embed agent-retrospect/SKILL.md
 var Instructions string
 
+//go:embed agent-retrospect-career/SKILL.md
+var CareerInstructions string
+
 // Install never overwrites local edits to an existing skill.
 func Install(root string) error {
+	return install(root, "agent-retrospect", Instructions)
+}
+
+// InstallCareer installs the optional career playbook beside the review skill.
+func InstallCareer(root string) error {
+	return install(root, "agent-retrospect-career", CareerInstructions)
+}
+
+func install(root, name, instructions string) error {
 	if root == "" {
 		return errors.New("choose a skills directory")
 	}
-	dir := filepath.Join(root, "agent-retrospect")
+	dir := filepath.Join(root, name)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
@@ -26,7 +38,7 @@ func Install(root string) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(Instructions)
+	_, err = f.WriteString(instructions)
 	return errors.Join(err, f.Close())
 }
 

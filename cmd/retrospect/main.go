@@ -21,7 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const help = `retrospect: local, cross-agent workflow reviews
+const help = `retrospect: explore local conversation history with your agent
 
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
@@ -29,20 +29,29 @@ const help = `retrospect: local, cross-agent workflow reviews
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
+  explore --project ID [--text TEXT] [--role user|assistant] [--source NAME]
+          [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID                    serve project tools on stdio
   findings --project ID               read unapproved agent observations
+  annotate --project ID               replace request labels from a JSON batch on stdin
+  annotations --project ID [--unclassified] [--offset N --limit N]
+  trends --project ID [--interval day|week|month|quarter|year|all]
+      annotations and trends: [--source NAME --from DATE --until DATE]
+      [--label DIMENSION=VALUE ...]
   skill [--install DIR]               print or install the portable agent skill
+  skill career [--install DIR]        print or install the optional career and resume skill
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
   review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID | --finding ID] [--coach PROGRAM]
-  context --project ID --pattern ID [--limit 6] [--from DATE --until DATE]
+  context --project ID (--text TEXT | --pattern ID) [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
   history --project ID                list saved review decisions as JSON
-  clear-reviews --project ID          erase all decisions for this project
+  clear-reviews --project ID          erase decisions and findings, not labels
+  clear-annotations --project ID      erase only this project's request labels
   delete --project ID --source NAME --session ID
 
 Native files: %s. Other sources use v1 JSONL.
@@ -77,14 +86,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return err
 	}
 	if args[0] == "skill" {
-		if len(args) == 1 {
-			_, err := io.WriteString(out, skill.Instructions)
+		instructions, install := skill.Instructions, skill.Install
+		args = args[1:]
+		if len(args) > 0 && args[0] == "career" {
+			instructions, install = skill.CareerInstructions, skill.InstallCareer
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			_, err := io.WriteString(out, instructions)
 			return err
 		}
-		if len(args) == 3 && args[1] == "--install" {
-			return skill.Install(args[2])
+		if len(args) == 2 && args[0] == "--install" {
+			return install(args[1])
 		}
-		return errors.New("usage: retrospect skill [--install DIR]")
+		return errors.New("usage: retrospect skill [career] [--install DIR]")
 	}
 	if args[0] == "capabilities" {
 		if len(args) != 1 {
@@ -110,6 +125,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "explore":
+		return exploreCommand(db, args, out, diagnostics)
+	case "annotate", "annotations", "trends":
+		return classificationCommand(db, command, args, in, out, diagnostics)
 	case "status":
 		if len(args) != 0 {
 			return errors.New("status takes no arguments")
@@ -121,7 +140,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "mcp", "findings", "report", "review", "context", "history", "brief", "show", "clear-reviews", "delete":
+	case "mcp", "findings", "report", "review", "context", "history", "brief", "show", "clear-reviews", "clear-annotations", "delete":
 		return projectCommand(ctx, db, command, args, in, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
@@ -144,7 +163,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&source, "source", "", "source name")
 		flags.StringVar(&session, "session", "", "session ID")
 	}
-	var finding string
+	var finding, text string
 	var limit int
 	if command == "report" || command == "review" || command == "context" {
 		date("from", &opts.From)
@@ -156,7 +175,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		case "context":
 			opts.Min = 1
 			flags.IntVar(&limit, "limit", 6, "maximum contextual examples (1-50)")
-			flags.StringVar(&pattern, "pattern", "", "report pattern ID (required)")
+			flags.StringVar(&pattern, "pattern", "", "report pattern ID")
+			flags.StringVar(&text, "text", "", "literal text in a request or reply")
 		case "report":
 			date("compare-from", &opts.CompareFrom)
 			date("compare-until", &opts.CompareUntil)
@@ -187,6 +207,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 			return errors.New("supply --source and --session")
 		}
 		return db.Delete(opts.Project, source, session)
+	case "clear-annotations":
+		return db.ClearAnnotations(opts.Project)
 	case "clear-reviews":
 		return db.ClearReviews(opts.Project)
 	case "history", "brief":
@@ -217,6 +239,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	if opts.Min < 1 || (!opts.Until.IsZero() && !opts.From.Before(opts.Until)) || opts.CompareFrom.IsZero() != opts.CompareUntil.IsZero() || (!opts.CompareFrom.IsZero() && !opts.CompareFrom.Before(opts.CompareUntil)) {
 		return errors.New("use positive --min and increasing date ranges; supply both comparison dates")
 	}
+	if command == "context" {
+		packet, err := loadContext(db, opts, pattern, text, limit)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(packet)
+	}
 	if command == "report" {
 		report, err := action.AnalyzeStream(func(visit func(action.Event) error) error {
 			return db.ScanEvents(opts.Project, time.Time{}, time.Time{}, visit)
@@ -238,7 +267,16 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		for _, f := range notes {
 			if f.ID == finding {
 				pattern = f.ID
-				summary = fmt.Sprintf("%s - %s | Hypothesis: %s | Proposed experiment: %s | Evaluation: %s", f.Analyst, f.Observation, f.Hypothesis, f.Experiment, f.Evaluation)
+				summary = f.Analyst + " - " + f.Observation
+				if f.Hypothesis != "" {
+					summary += " | Hypothesis: " + f.Hypothesis
+				}
+				if f.Experiment != "" {
+					summary += " | Proposed experiment: " + f.Experiment
+				}
+				if f.Evaluation != "" {
+					summary += " | Evaluation: " + f.Evaluation
+				}
 				break
 			}
 		}
@@ -260,13 +298,6 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	}
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
 		return err
-	}
-	if command == "context" {
-		packet, err := action.Context(events, opts, pattern, limit)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(packet)
 	}
 	if command == "review" {
 		history, err := db.History(opts.Project)

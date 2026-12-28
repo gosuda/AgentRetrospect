@@ -50,6 +50,12 @@ func (s Store) ensureTimeline(project string) error {
 // ScanEvents streams [from,until) in conversation order. The visitor must
 // finish before another operation can acquire the database lock.
 func (s Store) ScanEvents(project string, from, until time.Time, visit func(action.Event) error) error {
+	return s.scanTimeline(project, from, until, func(_ *pebble.DB, e action.Event) error {
+		return visit(e)
+	})
+}
+
+func (s Store) scanTimeline(project string, from, until time.Time, visit func(*pebble.DB, action.Event) error) error {
 	if err := s.ensureTimeline(project); err != nil {
 		return err
 	}
@@ -81,7 +87,7 @@ func (s Store) ScanEvents(project string, from, until time.Time, visit func(acti
 				return errors.New("invalid timeline reference")
 			}
 			found = true
-			if err := visit(r.Event); err != nil {
+			if err := visit(db, r.Event); err != nil {
 				return err
 			}
 		}

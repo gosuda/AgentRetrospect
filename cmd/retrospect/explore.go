@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"flag"
+	"io"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -28,6 +32,7 @@ type browse struct {
 type searchQuery struct {
 	browse
 	Text string `json:"text"`
+	Role string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
 }
 type turnsQuery struct {
 	browse
@@ -73,6 +78,216 @@ func (q scope) walk(db store.Store, project string, visit func(action.Event) err
 }
 
 var pageFull = errors.New("page full")
+
+func exploreCommand(db store.Store, args []string, out, diagnostics io.Writer) error {
+	f := flag.NewFlagSet("explore", flag.ContinueOnError)
+	f.SetOutput(diagnostics)
+	project := f.String("project", "", "project ID (required)")
+	var q searchQuery
+	q.scope.flags(f)
+	q.page.flags(f)
+	f.StringVar(&q.Session, "session", "", "session ID")
+	f.StringVar(&q.Text, "text", "", "case-insensitive literal text")
+	f.StringVar(&q.Role, "role", "", "user or assistant (default both)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || !action.ValidID(*project) {
+		return errors.New("supply --project ID and flags only")
+	}
+	r, err := q.messages(db, *project, nil)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(r)
+}
+
+func (q *scope) flags(f *flag.FlagSet) {
+	f.StringVar(&q.Source, "source", "", "agent source")
+	f.StringVar(&q.From, "from", "", "inclusive UTC date")
+	f.StringVar(&q.Until, "until", "", "exclusive UTC date")
+}
+
+func (p *page) flags(f *flag.FlagSet) {
+	f.IntVar(&p.Offset, "offset", 0, "skip matches")
+	f.IntVar(&p.Limit, "limit", 10, "page size (1-50)")
+}
+
+// Keep some leading context even for a match deep inside a long message.
+func previewAt(e action.Event, start int) action.Event {
+	for range 48 {
+		if start == 0 {
+			break
+		}
+		_, size := utf8.DecodeLastRuneInString(e.Content[:start])
+		start -= size
+	}
+	e.Content = e.Content[start:]
+	e = action.Preview(e)
+	if start > 0 {
+		e.Content = "…" + e.Content
+	}
+	return e
+}
+
+func (q searchQuery) messages(db store.Store, project string, turns []string) (results, error) {
+	out := results{Items: []action.Event{}}
+	n, err := q.size()
+	if err != nil {
+		return out, err
+	}
+	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
+		return out, errors.New("use role user or assistant")
+	}
+	var match *regexp.Regexp
+	if q.Text != "" {
+		match, err = regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
+		if err != nil {
+			return out, errors.New("invalid search text")
+		}
+	}
+	skip := q.Offset
+	err = q.walk(db, project, func(e action.Event) error {
+		if e.Type == action.UsageOnly || q.Session != "" && q.Session != e.Session ||
+			q.Role != "" && e.Type != q.Role+"_message" || len(turns) > 0 && !slices.Contains(turns, e.Turn) {
+			return nil
+		}
+		start := 0
+		if match != nil {
+			loc := match.FindStringIndex(e.Content)
+			if loc == nil {
+				return nil
+			}
+			start = loc[0]
+		}
+		for {
+			var rest string
+			if len(turns) > 0 && len(e.Content) > 2048 {
+				end := 2048
+				for !utf8.RuneStart(e.Content[end]) {
+					end--
+				}
+				rest = e.Content[end:]
+				e.Content = e.Content[:end]
+			}
+			if skip > 0 {
+				skip--
+			} else {
+				if len(out.Items) == n {
+					next := q.Offset + n
+					out.Next = &next
+					return pageFull
+				}
+				if len(turns) == 0 {
+					e = previewAt(e, start)
+				}
+				out.Items = append(out.Items, e)
+			}
+			if rest == "" {
+				return nil
+			}
+			e.Content = rest
+			e.Usage = nil
+		}
+	})
+	if errors.Is(err, pageFull) {
+		err = nil
+	}
+	return out, err
+}
+
+type exchange struct {
+	Previous *action.Event `json:"previous_reply,omitempty"`
+	Request  *action.Event `json:"request,omitempty"`
+	Match    *action.Event `json:"earlier_matching_reply,omitempty"`
+	Reply    *action.Event `json:"last_reply,omitempty"`
+	Next     *action.Event `json:"next_request,omitempty"`
+}
+
+func loadContext(db store.Store, opts action.ReportOptions, pattern, text string, limit int) (any, error) {
+	if (pattern == "") == (strings.TrimSpace(text) == "") || limit < 1 || limit > 50 {
+		return nil, errors.New("supply either text or a pattern ID and a limit of 1-50")
+	}
+	if pattern != "" {
+		events, err := db.Events(opts.Project)
+		if err != nil {
+			return nil, err
+		}
+		return action.Context(events, opts, pattern, limit)
+	}
+	if !opts.Until.IsZero() && !opts.From.Before(opts.Until) {
+		return nil, errors.New("use increasing dates")
+	}
+	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(text))
+	if err != nil {
+		return nil, errors.New("invalid search text")
+	}
+	// Keep only the current turn per session and the most recent matches.
+	type cursor struct {
+		current      *exchange
+		matched      bool
+		replyMatched bool
+	}
+	sessions := make(map[[2]string]*cursor)
+	recent := make([]*exchange, 0, limit)
+	count := 0
+	err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
+		if e.Type == action.UsageOnly {
+			return nil
+		}
+		key := [2]string{e.Source, e.Session}
+		c := sessions[key]
+		if c == nil {
+			c = &cursor{current: &exchange{}}
+			sessions[key] = c
+		}
+		loc := match.FindStringIndex(e.Content)
+		if loc != nil {
+			e = previewAt(e, loc[0])
+		} else {
+			e = action.Preview(e)
+		}
+		if e.Type == action.User {
+			c.current.Next = &e
+			c.current = &exchange{Previous: c.current.Reply, Request: &e}
+			c.matched, c.replyMatched = false, false
+		} else {
+			if c.current.Request != nil && c.current.Request.Turn != e.Turn {
+				return nil
+			}
+			if c.current.Request == nil && c.current.Reply != nil && c.current.Reply.Turn != e.Turn {
+				c.current = &exchange{Previous: c.current.Reply}
+				c.matched, c.replyMatched = false, false
+			}
+			if c.replyMatched && c.current.Match == nil {
+				c.current.Match = c.current.Reply
+			}
+			c.replyMatched = loc != nil
+			c.current.Reply = &e
+		}
+		if loc != nil && !c.matched {
+			c.matched = true
+			if len(recent) < limit {
+				recent = append(recent, c.current)
+			} else {
+				recent[count%limit] = c.current
+			}
+			count++
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, store.ErrNoEvents) {
+		return nil, err
+	}
+	if count > limit {
+		split := count % limit
+		slices.Reverse(recent[:split])
+		slices.Reverse(recent[split:])
+	} else {
+		slices.Reverse(recent)
+	}
+	return map[string]any{"matched_turns": count, "examples": recent}, nil
+}
 
 func explore(s *mcp.Server, db store.Store, project string) {
 	register(s, "overview", "Count visible messages, sessions and usage records by source for the selected period.", func(q scope) (any, error) {
@@ -144,76 +359,23 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		})
 		return out, err
 	})
-	messages := func(q browse, text string, turns []string) (any, error) {
-		n, err := q.size()
-		if err != nil {
-			return nil, err
-		}
-		out := results{Items: []action.Event{}}
-		matches := 0
-		err = q.walk(db, project, func(e action.Event) error {
-			if e.Type == action.UsageOnly || q.Session != "" && q.Session != e.Session {
-				return nil
-			}
-			if len(turns) > 0 && !slices.Contains(turns, e.Turn) {
-				return nil
-			}
-			if text != "" && !strings.Contains(strings.ToLower(e.Content), text) {
-				return nil
-			}
-			for {
-				var rest string
-				if len(turns) > 0 {
-					if len(e.Content) > 2048 {
-						end := 2048
-						for !utf8.RuneStart(e.Content[end]) {
-							end--
-						}
-						rest = e.Content[end:]
-						e.Content = e.Content[:end]
-					}
-				} else {
-					e = action.Preview(e)
-				}
-				matches++
-				if matches > q.Offset {
-					if len(out.Items) == n {
-						next := matches - 1
-						out.Next = &next
-						return pageFull
-					}
-					out.Items = append(out.Items, e)
-				}
-				if rest == "" {
-					break
-				}
-				e.Content = rest
-				e.Usage = nil
-			}
-			return nil
-		})
-		if errors.Is(err, pageFull) {
-			err = nil
-		}
-		return out, err
-	}
-	register(s, "search", "Search visible messages by case-insensitive literal text. Returns excerpts.", func(q searchQuery) (any, error) {
+	register(s, "search", "Search visible messages by case-insensitive literal text. Returns excerpts around each message's first match.", func(q searchQuery) (any, error) {
 		if strings.TrimSpace(q.Text) == "" {
 			return nil, errors.New("supply text")
 		}
-		return messages(q.browse, strings.ToLower(q.Text), nil)
+		return q.messages(db, project, nil)
 	})
 	register(s, "read_session", "Read chronological message excerpts. Requires source and session_id.", func(q browse) (any, error) {
 		if q.Source == "" || q.Session == "" {
 			return nil, errors.New("supply source and session_id")
 		}
-		return messages(q, "", nil)
+		return (searchQuery{browse: q}).messages(db, project, nil)
 	})
 	register(s, "read_turns", "Read sanitized messages for 1-50 turn_ids in a source and session_id. Join consecutive chunks with the same event_id across pages.", func(q turnsQuery) (any, error) {
 		if q.Source == "" || q.Session == "" || len(q.Turns) < 1 || len(q.Turns) > 50 {
 			return nil, errors.New("supply source, session_id and 1-50 turn_ids")
 		}
-		return messages(q.browse, "", q.Turns)
+		return (searchQuery{browse: q.browse}).messages(db, project, q.Turns)
 	})
 	register(s, "sample", "Uniform sample of user requests without replacement. Limit 1-50.", func(q sampleQuery) (any, error) {
 		n, err := (page{Limit: q.Limit}).size()
