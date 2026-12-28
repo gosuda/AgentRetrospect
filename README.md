@@ -90,6 +90,12 @@ For example, your agent can use the surrounding turns to:
 - **Distinguish a pivot from a loop** by checking whether a repeated request followed new evidence or a missed constraint.
 - **Revisit a decision** by comparing the original constraint with the current code and tests instead of adding a permanent rule.
 
+### Search on large projects
+
+The first literal search of three or more Unicode characters builds a local trigram index from the project's sanitized messages. This first lookup takes longer and holds the database lock. Later imports update the index automatically. Deleting a session drops the project's index; the next eligible search rebuilds it from the remaining records.
+
+`explore --text`, `context --text` and MCP `search` use the same index. Each result is checked against the message text, so punctuation, case-insensitive matching and Korean text work as before. Short or very common terms use an ordered scan. For faster lookups, include a distinctive phrase or identifier.
+
 ### Save an observation
 
 Call `save_note` with free text and 1–50 distinct message references:

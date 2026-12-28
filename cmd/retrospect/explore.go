@@ -60,6 +60,10 @@ func (p page) size() (int, error) {
 }
 
 func (q scope) walk(db store.Store, project string, visit func(action.Event) error) error {
+	return q.walkText(db, project, "", false, visit)
+}
+
+func (q scope) walkText(db store.Store, project, text string, context bool, visit func(action.Event) error) error {
 	o, err := q.options(project)
 	if err != nil {
 		return err
@@ -67,7 +71,7 @@ func (q scope) walk(db store.Store, project string, visit func(action.Event) err
 	if !o.Until.IsZero() && !o.From.Before(o.Until) {
 		return errors.New("use increasing dates")
 	}
-	err = db.ScanEvents(project, o.From, o.Until, func(e action.Event) error {
+	err = db.ScanCandidates(project, o.From, o.Until, text, context, func(e action.Event) error {
 		if q.Source != "" && e.Source != q.Source {
 			return nil
 		}
@@ -149,7 +153,7 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 		}
 	}
 	skip := q.Offset
-	err = q.walk(db, project, func(e action.Event) error {
+	err = q.walkText(db, project, q.Text, false, func(e action.Event) error {
 		if e.Type == action.UsageOnly || q.Session != "" && q.Session != e.Session ||
 			q.Role != "" && e.Type != q.Role+"_message" || len(turns) > 0 && !slices.Contains(turns, e.Turn) {
 			return nil
@@ -248,7 +252,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	sessions := make(map[[2]string]*cursor)
 	recent := make([]*exchange, 0, limit)
 	count := 0
-	err = q.walk(db, project, func(e action.Event) error {
+	err = q.walkText(db, project, q.Text, true, func(e action.Event) error {
 		if e.Type == action.UsageOnly || q.Session != "" && e.Session != q.Session {
 			return nil
 		}
