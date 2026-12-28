@@ -1,0 +1,6 @@
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Thursday, Jul 23, 2026, 11:20 PM (UTC+2)</timestamp>\n<user_query>Use pnpm instead of npm</user_query>\nprivate"}]}}
+{"role":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","input":{"text":"private"}},{"type":"text","text":"Done password=fixtureCanary"}]}}
+{"role":"user","message":{"content":[{"type":"tool_result","content":"private"}]}}
+{"type":"turn_ended"}
+{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Thursday, Jul 23, 2026, 11:20 PM (UTC+2)</timestamp>\n<user_query>Use pnpm instead of npm</user_query>\nprivate"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}

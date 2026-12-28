@@ -142,6 +142,10 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 				return err
 			}
 			if found {
+				// Timestamp-free Cursor snapshots have a new mtime after every append.
+				if e.FileTime {
+					e.Time = prev.Time
+				}
 				if !sameEvent(prev.Event, e) {
 					return fmt.Errorf("item %d: event ID reused with different data", i+1)
 				}
@@ -173,6 +177,7 @@ func sameEvent(a, b action.Event) bool {
 	if a.Usage != nil && b.Usage != nil && *a.Usage == *b.Usage {
 		a.Usage = b.Usage
 	}
+	a.FileTime, b.FileTime = false, false
 	return a == b
 }
 

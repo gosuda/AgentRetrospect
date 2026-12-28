@@ -2,7 +2,7 @@
 
 A local Go CLI for improving how you work with coding agents. Collect visible conversations, inspect recurring corrections and retries, and decide with the developer what to try next. Bring the approved experiment to another agent, then revisit it after new work.
 
-The default workflow needs **no API key, model, server or agent plugin**. It never changes project instructions. Native readers support **Antigravity CLI (`agy`), Oh My Pi (`omp`), Codex and OpenCode**. Any other agent can send [v1 JSONL](#v1-event-protocol).
+The default workflow needs **no API key, model, server or agent plugin**. It never changes project instructions. Native readers support **Claude Code (`claude`), Cursor (`cursor`), Antigravity CLI (`agy`), Oh My Pi (`omp`), Codex and OpenCode**. Any other agent can send [v1 JSONL](#v1-event-protocol).
 
 ## Start with a sample
 
@@ -26,6 +26,8 @@ The [sample](examples/demo.jsonl) contains two corrections about the package man
 All sources start disabled. `enable` grants permission; it does not scan your machine. Each import reads the file you name or a finite stream on stdin. Use a stable `--project` ID to connect agents and worktrees intentionally. Otherwise the exact event `project_id`, then `workspace`, is used. Paths, aliases and repositories are not automatically merged.
 
 ```sh
+retrospect enable claude
+retrospect enable cursor
 retrospect enable agy
 retrospect enable omp
 retrospect enable codex
@@ -34,15 +36,25 @@ retrospect enable opencode
 
 | Source | Input and example | If collection fails or is empty |
 | --- | --- | --- |
+| `claude` | `retrospect import --source claude --project app "$HOME/.claude/projects/<project>/<session>.jsonl"` | Use a main Claude Code session with sessionId, uuid, timestamp and message.content. The native cwd is the workspace fallback. |
+| `cursor` | `retrospect import --source cursor --project app "$HOME/.cursor/projects/<workspace>/agent-transcripts/<id>/<id>.jsonl"` | Use an explicit project for local transcripts. Flat <id>.jsonl and complete non-delta CLI stream-json captures are also supported. |
 | `agy` | `retrospect import --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"` | Use the actual conversation UUID and keep the native `<uuid>/.system_generated/logs/` path. `transcript.jsonl` is also accepted; prefer the full file. Steps omit workspace, so specify `--project`. Only completed explicit requests in `<USER_REQUEST>` and corresponding model replies are imported. Do not assign every conversation under `brain` to one project. |
 | `omp` | `retrospect import --source omp --project app "$HOME/.omp/agent/sessions/<encoded-cwd>/<session>.jsonl"` | Use the original session JSONL, not HTML export. Check your profile or `PI_CODING_AGENT_DIR`. Headers, optional title slots, parent-linked messages and `forkedAt` are recognized. Synthetic prompts, tool results and non-text blocks are not conversation text. |
 | `codex` | `retrospect import --source codex --project app /path/to/rollout.jsonl` | Choose an uncompressed local session under `$CODEX_HOME/sessions` (usually `~/.codex/sessions`). Start at `session_meta`, not a tail fragment or `history.jsonl`. The rollout format is version-dependent; use the v1 protocol for unsupported versions. |
 | `opencode` | `opencode session export SESSION_ID \| retrospect import --source opencode --project app` | Use `opencode session list` to find the session. Older versions use `opencode export SESSION_ID`. Feed one complete JSON export, not a database or streaming run log. Re-export to collect later turns. |
 | Any other agent | `retrospect enable my-agent`, then `retrospect import --source my-agent --project app events.jsonl` | Check `schema_version`, source spelling, IDs and timestamps. Use `--format jsonl` to send canonical events even under a built-in source name. |
 
+### Claude Code and Cursor layouts
+
+The [sanitized fixtures](adapter/testdata) model Claude Code session JSONL, Cursor IDE role/message JSONL and Cursor CLI type/message stream-json. For Claude Code, resumed messages retain their UUIDs and replies follow parent links through tool records. Cursor local IDE and CLI transcripts use the file stem as session ID when absent and record numbers when UUIDs are missing. Use one append-only file per session. Keep records in their original order. CLI captures use session_id and timestamp_ms when provided. SQLite stores, streamed deltas and legacy plain text exports are outside these layouts.
+
+Cursor dates may be approximate. The reader prefers record timestamps, then a supported English timestamp wrapper with UTC offset. Undated replies inherit the request clock. With no clock it uses file modification time at first import, preserved on replay. This may place historic requests in one date window. Both readers omit token usage, skip subagents directories and marked sidechains, and select visible text only. Use `--format jsonl` for canonical v1 producers under either name.
+
 **Incremental collection:** `watch` runs outside the coding agent. It polls explicit paths or quoted file globs (5 seconds by default), checking files when size or modification time changes. For v1 JSONL, a running watcher hashes the committed prefix and decodes only appended records when it matches. The checkpoint advances in memory after successful ingestion. Rewrites, truncation, skipped records and native formats use full replay. It retries incomplete snapshots; Ctrl+C stops it. Quote globs so new matching files are discovered. Use absolute paths; the program does not expand `~` itself.
 
 ```sh
+retrospect watch --source claude --project app "$HOME/.claude/projects/<project>/*.jsonl"
+retrospect watch --source cursor --project app "$HOME/.cursor/projects/<workspace>/agent-transcripts/*/*.jsonl"
 retrospect watch --source omp --project app --interval 10s "$HOME/.omp/agent/sessions/<encoded-cwd>/*.jsonl"
 retrospect watch --source agy --project app "$HOME/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl"
 ```
@@ -53,6 +65,8 @@ A fresh watcher replays the selected files safely. For exporters that rewrite a 
 
 ```sh
 retrospect status
+retrospect disable claude
+retrospect disable cursor
 retrospect disable agy
 retrospect disable omp
 retrospect disable codex

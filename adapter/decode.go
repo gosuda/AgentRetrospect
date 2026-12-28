@@ -26,6 +26,10 @@ func Decode(source, format string, r io.Reader, emit func(action.Event) error) e
 		return JSONL(r, emit)
 	case "auto":
 		switch source {
+		case "claude":
+			return Claude(r, emit)
+		case "cursor":
+			return Cursor(r, emit)
 		case "omp":
 			return OMP(r, emit)
 		case "agy":
