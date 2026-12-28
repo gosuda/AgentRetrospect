@@ -79,6 +79,51 @@ func TestSearchIndexLifecycle(t *testing.T) {
 	check(time.Time{}, "0", "3", "4098", "4096", "4097", "4099", "4100")
 }
 
+func TestEnglishSearchTextLifecycle(t *testing.T) {
+	s, items := searchFixture(t, 2)
+	items[0].Content = "이 캐시가 꼭 필요한가요?"
+	items[1].Session = "other"
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+	hint := SearchText{EventRef{"demo", "chat", "0", "0"}, "Is this cache necessary?"}
+	bad := hint
+	bad.Ref.Turn = "wrong"
+	if _, err := s.SaveSearchText("app", []SearchText{hint, bad}); err == nil {
+		t.Fatal("accepted wrong turn")
+	}
+	check := func(term string, want int) {
+		t.Helper()
+		n := 0
+		err := s.ScanCandidates("app", time.Time{}, time.Time{}, term, false, func(e action.Event) error {
+			if e.SearchText == hint.Text && e.Content == items[0].Content {
+				n++
+			}
+			return nil
+		})
+		if err != nil || n != want {
+			t.Fatal(term, n, err)
+		}
+	}
+	check("cache", 0)
+	if n, err := s.SaveSearchText("app", []SearchText{hint}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	check("cache", 1)
+	check("Is", 1)
+	if c, err := s.Import("demo", "", items); err != nil || c.Duplicate != 2 {
+		t.Fatal(c, err)
+	}
+	if err := s.Delete("app", "demo", "other"); err != nil {
+		t.Fatal(err)
+	}
+	check("cache", 1)
+	if err := s.Delete("app", "demo", "chat"); err != nil {
+		t.Fatal(err)
+	}
+	check("cache", 0)
+}
+
 func BenchmarkLiteralSearch(b *testing.B) {
 	s, items := searchFixture(b, 20000)
 	const text = "rare.lockfile"

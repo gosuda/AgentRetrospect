@@ -136,6 +136,17 @@ func previewAt(e action.Event, start int) action.Event {
 	return e
 }
 
+// An English-only hit has no corresponding byte offset in the original.
+func matchLocation(match *regexp.Regexp, e action.Event) []int {
+	if loc := match.FindStringIndex(e.Content); loc != nil {
+		return loc
+	}
+	if e.SearchText != "" && match.MatchString(e.SearchText) {
+		return []int{0}
+	}
+	return nil
+}
+
 func (q searchQuery) messages(db store.Store, project string, turns []string) (results, error) {
 	out := results{Items: []action.Event{}}
 	n, err := q.size()
@@ -160,7 +171,7 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 		}
 		start := 0
 		if match != nil {
-			loc := match.FindStringIndex(e.Content)
+			loc := matchLocation(match, e)
 			if loc == nil {
 				return nil
 			}
@@ -272,7 +283,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 		}
 		var loc []int
 		if q.Role == "" || e.Type == q.Role+"_message" {
-			loc = match.FindStringIndex(e.Content)
+			loc = matchLocation(match, e)
 		}
 		if loc != nil {
 			e = previewAt(e, loc[0])

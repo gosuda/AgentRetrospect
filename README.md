@@ -65,6 +65,7 @@ The default server exposes seven tools:
 | `sample` | Draw a uniform sample of user requests without replacement. |
 | `notes` | Read saved observations, including earlier findings. |
 | `save_note` | Append an observation citing messages in this project. |
+| `save_search_text` | Attach English search terms to existing messages without changing the transcript. |
 
 Discovery and message tools accept `source`, `from` and `until`. Pass `next_offset` as `offset` for paged results. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets.
 
@@ -89,6 +90,18 @@ For example, your agent can use the surrounding turns to:
 - **Resume an experiment** by finding the last reported result and the next step discussed in another tool.
 - **Distinguish a pivot from a loop** by checking whether a repeated request followed new evidence or a missed constraint.
 - **Revisit a decision** by comparing the original constraint with the current code and tests instead of adding a permanent rule.
+
+### Search across languages
+
+Ask your host agent to index a session in English using the retrospective skill. The agent reads the original messages and calls `save_search_text`, for example:
+
+```json
+{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"search_text":"Is this cache necessary?"}]}
+```
+
+Now `context --text cache` can find “이 캐시가 꼭 필요한가요?” even though the message contains no English. CLI and MCP search check both fields and return the original `content` alongside the derived `search_text`. Imports do not call a model. Messages without English text remain searchable in the original language.
+
+Each batch adds up to 50 hints (1,024 bytes each). Existing hints are skipped; an invalid reference rejects the batch. Deleting a session removes its hints. Treat hints as search aids, not quotations.
 
 ### Search on large projects
 

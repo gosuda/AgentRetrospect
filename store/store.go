@@ -132,6 +132,9 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 				counts.Skipped++
 				continue
 			}
+			if e.SearchText != "" {
+				return errors.New("search_text is derived; use save_search_text after import")
+			}
 			if err := e.Prepare(source, target); err != nil {
 				return fmt.Errorf("item %d: %w", i+1, err)
 			}
@@ -249,7 +252,7 @@ func (s Store) Delete(project, source, session string) error {
 		}); err != nil {
 			return err
 		}
-		for _, prefix := range []string{"event", "annotation"} {
+		for _, prefix := range []string{"event", "annotation", "search-text"} {
 			span := bounds(prefix, project, source, session)
 			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
 				return err

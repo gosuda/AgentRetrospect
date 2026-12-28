@@ -153,6 +153,20 @@ func TestMCPProjectEvidence(t *testing.T) {
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
 	reader := connect("long", false)
+	hint := map[string]any{"items": []store.SearchText{{Ref: store.EventRef{Source: "demo", Session: "s", Turn: "t", ID: "reply"}, Text: "Apply API.V2 migration password=privateSample"}}}
+	reject("save_search_text", hint)
+	if got := call(reader, "save_search_text", hint); !strings.Contains(got, `"added":1`) {
+		t.Fatal(got)
+	}
+	if got := call(reader, "search", map[string]any{"text": "migration", "context": true}); !strings.Contains(got, `"matched_turns":1`) || !strings.Contains(got, `"search_text":"Apply`) || !strings.Contains(got, "한한") || strings.Contains(got, "privateSample") {
+		t.Fatal(got)
+	}
+	if got := invoke(t, "", "explore", "--project", "long", "--text", "migration"); !strings.Contains(got, `"event_id":"reply"`) {
+		t.Fatal(got)
+	}
+	if got := call(reader, "save_search_text", hint); !strings.Contains(got, `"skipped":1`) {
+		t.Fatal(got)
+	}
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"estimate","timestamp":"2026-02-02T01:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":7}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"more","timestamp":"2026-02-02T02:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":8}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"zero","timestamp":"2026-02-02T03:00:00Z","type":"usage","usage":{"kind":"measured","tokens":0}}`, "import", "--source", "demo")
