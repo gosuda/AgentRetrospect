@@ -38,6 +38,7 @@ const help = `retrospect: local, cross-agent workflow reviews
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
   review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID | --finding ID] [--coach PROGRAM]
+                      [--apply-skill PATH [--retry]]
   context --project ID --pattern ID [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
@@ -144,7 +145,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&source, "source", "", "source name")
 		flags.StringVar(&session, "session", "", "session ID")
 	}
-	var finding string
+	var finding, skillPath string
+	var retry bool
 	var limit int
 	if command == "report" || command == "review" || command == "context" {
 		date("from", &opts.From)
@@ -162,6 +164,14 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 			date("compare-until", &opts.CompareUntil)
 			flags.StringVar(&opts.Format, "format", "markdown", "markdown or json")
 		case "review":
+			flags.Func("apply-skill", "sync each confirmed plan to an existing SKILL.md", func(path string) error {
+				if path == "" || skillPath != "" {
+					return errors.New("specify one SKILL.md path")
+				}
+				skillPath = path
+				return nil
+			})
+			flags.BoolVar(&retry, "retry", false, "sync the latest saved decision for --pattern or --finding after confirmation")
 			flags.StringVar(&finding, "finding", "", "manually review an agent finding")
 			flags.StringVar(&coach, "coach", "", "trusted external dialogue program; receives review evidence")
 			flags.StringVar(&pattern, "pattern", "", "discuss only this report pattern ID")
@@ -227,6 +237,9 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		return report.Write(out, opts.Format)
 	}
 	var summary string
+	if retry && (skillPath == "" || (pattern == "" && finding == "")) {
+		return errors.New("use --retry with --apply-skill PATH and one of --pattern ID or --finding ID")
+	}
 	if finding != "" {
 		if pattern != "" {
 			return errors.New("choose one pattern or finding")
@@ -248,14 +261,15 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	}
 	var events []action.Event
 	var err error
-	if finding != "" {
+	// A retry uses the saved decision, even after session deletion.
+	if !retry && finding != "" {
 		err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
 			if e.Type == action.User {
 				events = append(events, action.Event{Project: e.Project, Type: e.Type, Time: e.Time})
 			}
 			return nil
 		})
-	} else {
+	} else if !retry {
 		events, err = db.Events(opts.Project)
 	}
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
@@ -273,7 +287,21 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		if err != nil {
 			return err
 		}
-		return action.Review(ctx, events, history, action.ReviewOptions{ReportOptions: opts, Coach: coach, Pattern: pattern, Finding: summary, Save: db.SaveDecision}, in, out)
+		review := action.ReviewOptions{ReportOptions: opts, Coach: coach, Pattern: pattern, Finding: summary, Save: db.SaveDecision, Retry: retry}
+		if skillPath != "" {
+			target, err := skill.OpenTarget(skillPath)
+			if err != nil {
+				return err
+			}
+			defer target.Close()
+			review.Skill = &action.SkillUpdate{
+				Path: target.Path(),
+				Apply: func(d action.Decision) error {
+					return db.WithCurrentDecision(opts.Project, d, target.Apply)
+				},
+			}
+		}
+		return action.Review(ctx, events, history, review, in, out)
 	}
 	return errors.New("unknown project command")
 }

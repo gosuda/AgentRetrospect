@@ -36,6 +36,14 @@ type Plan struct {
 	Plan    string `json:"plan"`
 }
 
+func approved(d action.Decision) (Plan, bool) {
+	switch d.Action {
+	case "try", "revise", "keep":
+		return Plan{d.Pattern, d.Action, action.Redact(d.Plan)}, true
+	}
+	return Plan{}, false
+}
+
 // Brief omits private rationale, transcript excerpts and superseded decisions.
 func Brief(history []action.Decision) []Plan {
 	plans := []Plan{}
@@ -46,8 +54,8 @@ func Brief(history []action.Decision) []Plan {
 			continue
 		}
 		seen[h.Pattern] = true
-		if h.Action == "try" || h.Action == "revise" || h.Action == "keep" {
-			plans = append(plans, Plan{h.Pattern, h.Action, h.Plan})
+		if plan, ok := approved(h); ok {
+			plans = append(plans, plan)
 		}
 	}
 	return plans

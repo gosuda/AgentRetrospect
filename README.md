@@ -103,10 +103,33 @@ retrospect history --project app
 The first ordered read builds a local timeline index for the project. Use the same binary version for writers and readers. Reports stream history in time order, retaining turn totals and prompt evidence. They still scan across date boundaries for retry context and delayed usage. Dates are UTC; `--from` is inclusive and `--until` exclusive. Markdown links point to evidence in the report; `show` returns the sanitized original turn as JSONL. JSON reports include stable project-scoped pattern IDs. By default a pattern needs two occurrences in either window. English and Korean request frames handle common wording variants; other languages benefit from text normalization. A retry chain is local to a source and session and includes the initial attempt. Categories can overlap. These are candidates, not proof of waste or failure.
 
 1. **Discuss.** `review` shows evidence, asks why the pattern arose and what would be preferable. Use `/skip` to defer or `/quit` to stop without saving the current discussion. Mark intentional repetition `normal`, or `try` one reversible change with a success criterion. Only an explicit `yes` saves the decision.
-2. **Apply deliberately.** `brief --project app` lists only active experiments and retained plans, without private rationale or conversation excerpts. The developer or an authorized agent applies the agreed change. No rule file is edited for you.
+2. **Apply deliberately.** `brief --project app` lists only active experiments and retained plans, without private rationale or conversation excerpts. By default, review saves decisions locally and leaves instructions alone. To update one existing skill as part of approval, [select it explicitly](#apply-a-plan-to-an-existing-skill).
 3. **Revisit.** After collecting new prompts, run `review` again. It compares occurrences and total project prompts before and after the decision, even if the pattern disappears. No new prompts means no verdict. Discuss side effects, then `keep`, `revise` or `stop`. The decision time is the measurement boundary, not proof of deployment. Use `review --project app --pattern ID` to focus on one result, revisit a retained plan or withdraw a plan before any new prompts arrive.
 
 **Optional conversational coach:** `retrospect review --project app --coach /path/to/trusted-program` enables `/ask QUESTION` at the discussion prompt. The executable receives a single JSON object on stdin (`task`, `current`, `previous`, `examples`, `chat`, `question`) and returns plain text on stdout. Use a local program or an operator-managed wrapper with no tool permissions. Timeout: 60 seconds; reply limit: 64 KiB. No shell is used. Only `/ask` invokes it. It runs with your privileges and may send data outside your machine; never enable an untrusted program. Answers are advisory, not decisions.
+
+### Apply a plan to an existing skill
+
+Choose a skill intended for this project. Anyone who can read it may see the plan. Supply the path to an existing, writable UTF-8 `SKILL.md` file. Use the real directory and file without symlinks.
+
+```sh
+retrospect review --project app --pattern PATTERN_ID --apply-skill ./skills/testing/SKILL.md
+retrospect review --project app --finding FINDING_ID --apply-skill ./skills/testing/SKILL.md
+```
+
+Review shows the plan and target before asking for `yes`. That answer saves the decision locally and immediately updates **only that entry**. You can omit the ID to review multiple patterns, each with its own confirmation. A declined or skipped proposal, `normal`, quitting and saving an MCP finding leave the file alone. MCP cannot select or edit skills.
+
+The entry contains the approved single-line plan between two HTML comments. The markers identify the project and pattern or finding by digest and detect manual edits. Evidence, analyst proposals and rationale stay out. Check the plan for sensitive details before confirming, since redaction is best effort.
+
+**Later reviews.** Repeat `--apply-skill` with the same path. `try` adds the plan, `revise` replaces it, `keep` retains it and `stop` removes it, including withdrawal without new work. Paths are never remembered. Reviews without the flag, switching targets and `clear-reviews` leave previous files untouched. Withdraw entries before clearing history if you want them removed.
+
+**Recovery.** If the local decision was saved but the file update failed, inspect the file and fix the reported problem. Restore a damaged entry from a trusted copy or move your edits outside its two markers and remove the complete damaged entry. Then repeat the command with the printed ID and `--retry`.
+
+```sh
+retrospect review --project app --pattern PATTERN_ID --apply-skill ./skills/testing/SKILL.md --retry
+```
+
+For a finding, use `--finding FINDING_ID` instead. Confirm the latest saved plan or withdrawal to sync it without adding a decision or restarting the measurement window. Repeating an unchanged update leaves the file intact.
 
 ## Analyze any source from an MCP client
 

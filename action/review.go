@@ -16,6 +16,7 @@ type dialogue struct {
 	input *bufio.Scanner
 	out   io.Writer
 	coach string
+	skill *SkillUpdate
 }
 
 // Ensure transcript text and external suggestions cannot control the terminal.
@@ -78,17 +79,55 @@ type ReviewOptions struct {
 	Coach, Pattern string
 	Finding        string
 	Save           func(project string, previous time.Time, d Decision) error
+	Skill          *SkillUpdate
+	Retry          bool
+}
+
+// SkillUpdate is available only for a target explicitly selected by the user.
+type SkillUpdate struct {
+	Path  string
+	Apply func(Decision) error
+}
+
+func (s *SkillUpdate) sync(decision Decision, out io.Writer) error {
+	if err := s.Apply(decision); err != nil {
+		idFlag := "--pattern"
+		if decision.Kind == "finding" {
+			idFlag = "--finding"
+		}
+		return fmt.Errorf("decision saved locally but skill sync failed: %w; fix the problem and repeat review with --apply-skill PATH %s %s --retry", err, idFlag, decision.Pattern)
+	}
+	fmt.Fprintf(out, "Skill synced: %q.\n", s.Path)
+	return nil
 }
 
 // Review revisits earlier experiments before opening new discussions. Events
 // and history must be in chronological order. Save runs only on confirmation.
 func Review(ctx context.Context, events []Event, history []Decision, opts ReviewOptions, in io.Reader, out io.Writer) error {
-	d := dialogue{input: bufio.NewScanner(in), out: out, coach: opts.Coach}
+	d := dialogue{input: bufio.NewScanner(in), out: out, coach: opts.Coach, skill: opts.Skill}
 	var previous time.Time
 	latest := make(map[string]Decision)
 	for _, decision := range history {
 		latest[decision.Pattern] = decision
 		previous = decision.At
+	}
+	if opts.Retry {
+		last, ok := latest[opts.Pattern]
+		if opts.Skill == nil || !ok || (last.Kind == "finding") != (opts.Finding != "") || (last.Plan == "" && last.Action != "stop") {
+			return errors.New("--retry requires --apply-skill PATH and a saved plan or withdrawal selected by --pattern or --finding")
+		}
+		prompt := fmt.Sprintf("Project %q. Apply saved plan %q to %q?", opts.Project, last.Plan, d.skill.Path)
+		if last.Action == "stop" {
+			prompt = fmt.Sprintf("Project %q. Remove withdrawn entry %q from %q?", opts.Project, last.Pattern, d.skill.Path)
+		}
+		confirm, err := d.choose(prompt, "yes", "no")
+		if err == io.EOF || confirm == "no" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return d.skill.sync(last, out)
 	}
 	now := time.Now().UTC()
 	if opts.Until.IsZero() || opts.Until.After(now) {
@@ -160,6 +199,9 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 			return err
 		}
 		previous = current.At
+		if d.skill != nil && current.Action != "normal" {
+			return d.skill.sync(current, out)
+		}
 		fmt.Fprintln(out, "Saved locally. No project instructions changed.")
 		return nil
 	}
@@ -215,6 +257,18 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	return nil
 }
 
+func (d *dialogue) confirm(question, choice string) (string, error) {
+	if d.skill != nil {
+		switch choice {
+		case "stop":
+			question = fmt.Sprintf("Remove this plan from future briefs and %q?", d.skill.Path)
+		case "try", "revise", "keep":
+			question = fmt.Sprintf("Save this decision and apply the plan to %q?", d.skill.Path)
+		}
+	}
+	return d.choose(question, "yes", "no")
+}
+
 func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision, examples []string, suggestion string) error {
 	out := d.out
 	trial := last.Plan != ""
@@ -223,7 +277,7 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 		if err != nil || choice == "skip" {
 			return err
 		}
-		confirm, err := d.choose("Remove this plan from future briefs?", "yes", "no")
+		confirm, err := d.confirm("Remove this plan from future briefs?", "stop")
 		if err == nil && confirm == "yes" {
 			current.Action = "stop"
 			current.Reason = "Withdrawn without a new measurement."
@@ -309,7 +363,7 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 	if current.Plan != "" {
 		fmt.Fprintln(out, "Plan:", current.Plan)
 	}
-	confirm, err := d.choose("Save this decision?", "yes", "no")
+	confirm, err := d.confirm("Save this decision?", current.Action)
 	if err != nil {
 		return err
 	}

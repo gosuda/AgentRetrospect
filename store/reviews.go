@@ -24,6 +24,36 @@ func (s Store) History(project string) ([]action.Decision, error) {
 	return list, err
 }
 
+// WithCurrentDecision prevents a delayed confirmation from restoring a
+// superseded plan. Keep the database lock only for the local file update.
+func (s Store) WithCurrentDecision(project string, expected action.Decision, apply func(string, action.Decision) error) error {
+	return s.view(func(db *pebble.DB) error {
+		it, err := db.NewIter(bounds("review", project))
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		for valid := it.Last(); valid; valid = it.Prev() {
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			var d action.Decision
+			if json.Unmarshal(v, &d) != nil {
+				return errors.New("invalid review history")
+			}
+			if d.Pattern != expected.Pattern {
+				continue
+			}
+			if d.At.Equal(expected.At) {
+				return apply(project, d)
+			}
+			break
+		}
+		return errors.Join(it.Error(), errors.New("review changed during confirmation"))
+	})
+}
+
 // A second reviewer may change a plan while the first waits for user input.
 func (s Store) SaveDecision(project string, previous time.Time, d action.Decision) error {
 	if !action.ValidID(project) || !action.ValidID(d.Pattern) || !d.At.After(previous) {
