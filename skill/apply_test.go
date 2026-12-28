@@ -183,3 +183,57 @@ func TestTargetRejectsSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetRejectsMovedDirectory(t *testing.T) {
+	path := fixture(t, "Original")
+	target, err := OpenTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	moved := filepath.Join(t.TempDir(), "moved")
+	if err := os.Rename(filepath.Dir(path), moved); err != nil {
+		t.Skip("cannot move an open directory", err)
+	}
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("Replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Apply("app", action.Decision{Pattern: "x", Action: "try", Plan: "Test"}); err == nil {
+		t.Fatal("reported success for moved directory")
+	}
+	if contents(t, filepath.Join(moved, filename)) != "Original" || contents(t, path) != "Replacement" {
+		t.Fatal("updated a skill outside the approved path")
+	}
+}
+
+func TestWithdrawalPreservesMixedLineEndings(t *testing.T) {
+	for _, original := range []string{"# Skill\n", "# Skill\r", "# Skill\r\n"} {
+		path := fixture(t, original)
+		target, err := OpenTarget(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Apply("app", action.Decision{Pattern: "x", Action: "try", Plan: "Check"}); err != nil {
+			t.Fatal(err)
+		}
+		target.Close()
+		const notes = "\r\nManual notes\r\n"
+		if err := os.WriteFile(path, []byte(contents(t, path)+notes), 0600); err != nil {
+			t.Fatal(err)
+		}
+		target, err = OpenTarget(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Close()
+		if err := target.Apply("app", action.Decision{Pattern: "x", Action: "stop"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := contents(t, path); got != original+notes {
+			t.Errorf("got %q, want %q", got, original+notes)
+		}
+	}
+}

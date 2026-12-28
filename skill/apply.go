@@ -34,18 +34,8 @@ func OpenTarget(path string) (*Target, error) {
 		return nil, err
 	}
 	parent := filepath.Dir(path)
-	for p := parent; p != filepath.Dir(p); p = filepath.Dir(p) {
-		// macOS exposes its temporary directories through system links.
-		if runtime.GOOS == "darwin" && (p == "/tmp" || p == "/var") {
-			break
-		}
-		info, err := os.Lstat(p)
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() {
-			return nil, errors.New("use the real skill directory without symlinks")
-		}
+	if err := checkDirectory(parent); err != nil {
+		return nil, err
 	}
 	dir, err := os.OpenRoot(parent)
 	if err != nil {
@@ -57,6 +47,23 @@ func OpenTarget(path string) (*Target, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+func checkDirectory(parent string) error {
+	for p := parent; p != filepath.Dir(p); p = filepath.Dir(p) {
+		// macOS exposes its temporary directories through system links.
+		if runtime.GOOS == "darwin" && (p == "/tmp" || p == "/var") {
+			break
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return errors.New("use the real skill directory without symlinks")
+		}
+	}
+	return nil
 }
 
 func (t *Target) Path() string { return filepath.Join(t.dir.Name(), filename) }
@@ -87,6 +94,19 @@ func (t *Target) load() error {
 }
 
 func (t *Target) unchanged() error {
+	// An open Root follows its directory across renames. Consent applies to
+	// the displayed path, so it must still name that same directory.
+	if err := checkDirectory(t.dir.Name()); err != nil {
+		return err
+	}
+	pinned, err := t.dir.Stat(".")
+	if err != nil {
+		return err
+	}
+	parent, err := os.Stat(t.dir.Name())
+	if err != nil || !os.SameFile(pinned, parent) {
+		return errors.New("skill directory changed during review")
+	}
 	current := Target{dir: t.dir}
 	if err := current.load(); err != nil {
 		return err
@@ -113,13 +133,13 @@ func (t *Target) Apply(project string, d action.Decision) error {
 
 	// Stage beside the original so a failed write cannot truncate the skill.
 	name := ".retrospect-" + rand.Text()
-	f, err := t.dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := t.stage(name)
 	if err != nil {
 		return err
 	}
 	defer t.dir.Remove(name)
 	_, err = f.WriteString(next)
-	if err == nil {
+	if err == nil && runtime.GOOS != "darwin" {
 		err = f.Chmod(t.info.Mode().Perm())
 	}
 	if err == nil {
@@ -173,12 +193,15 @@ func entries(text string) (map[string]string, error) {
 
 func (t *Target) update(key, plan string) string {
 	text := t.text
+	// Only the entry knows which separator we added. Handwritten notes may
+	// use a different newline, or the original text may end in a bare CR.
+	old := t.blocks[key]
 	nl := "\n"
-	if strings.Contains(text, "\r\n") {
+	if strings.Contains(old, "\r\n") || (old == "" && strings.Contains(text, "\r\n")) {
 		nl = "\r\n"
 	}
 	block := marker + "begin " + key + " -->" + nl + "- " + plan + nl + marker + "end " + digest(key, plan) + " -->"
-	if old := t.blocks[key]; old != "" {
+	if old != "" {
 		before, after, _ := strings.Cut(text, old)
 		if plan == "" {
 			return strings.TrimSuffix(before, nl) + after

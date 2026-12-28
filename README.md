@@ -121,6 +121,8 @@ Review shows the plan and target before asking for `yes`. That answer saves the 
 
 The entry contains the approved single-line plan between two HTML comments. The markers identify the project and pattern or finding by digest and detect manual edits. Evidence, analyst proposals and rationale stay out. Check the plan for sensitive details before confirming, since redaction is best effort.
 
+Updates replace the file from the same directory and preserve its permission bits. On macOS the volume must support cloning the file with its access control list and extended attributes, including Finder tags. If the clone fails or ownership or permissions would change, review leaves the original file intact.
+
 **Later reviews.** Repeat `--apply-skill` with the same path. `try` adds the plan, `revise` replaces it, `keep` retains it and `stop` removes it, including withdrawal without new work. Paths are never remembered. Reviews without the flag, switching targets and `clear-reviews` leave previous files untouched. Withdraw entries before clearing history if you want them removed.
 
 **Recovery.** If the local decision was saved but the file update failed, inspect the file and fix the reported problem. Restore a damaged entry from a trusted copy or move your edits outside its two markers and remove the complete damaged entry. Then repeat the command with the printed ID and `--retry`.
