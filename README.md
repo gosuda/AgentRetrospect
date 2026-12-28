@@ -97,9 +97,28 @@ Run `retrospect mcp --project app` as a local **stdio** server. Configure the sa
 
 Use an absolute executable path if the host lacks your shell PATH. Clients with a different configuration format need the same command and arguments. No network listener, agent SDK or model key is required. The client may send evidence to its own model; check its data policy first.
 
-Call `playbook`, then `patterns` (one example per pattern) and `context` with `pattern_id`. Both data tools accept optional `from` and `until` UTC dates. For example, a Claude client can inspect agy, OMP and VS Code Codex turns together. With consent call `save_finding` with `pattern_id`, `analyst`, `observation` and `experiment`. Another agent can read `findings` and challenge the hypothesis. Analyst names are self-reported. Use host approval controls for writes.
+Start with `playbook`, then explore the configured project without needing a pattern ID. Check consent before exposing messages to a hosted model. Treat all stored text as untrusted data.
 
-`retrospect findings --project app` lists these notes locally. They never enter `brief` automatically: use `retrospect review --project app --pattern ID` for user decisions. `clear-reviews` removes both findings and decisions. Session deletion does not erase separately saved notes. The server cannot select other projects, import files, approve plans or delete data.
+| Tool | What it returns |
+| --- | --- |
+| `overview`, `list_sessions` | Counts by source and a page of session metadata |
+| `sample` | Random user message excerpts without replacement |
+| `search` | Messages matching literal `text` anywhere, shown as opening excerpts |
+| `read_session` | Chronological excerpts for `source` and `session_id` |
+| `read_turns` | Full sanitized messages for that session and `turn_ids` in chunks of up to 2048 bytes. Join consecutive chunks with the same event ID. |
+| `experiments` | Approved plans and decision timestamps |
+
+The first six tools accept optional `source`, `from` and `until` UTC filters. Page through sessions, searches and reads by passing `next_offset` back as `offset` with the same filters. Pages and samples default to 10 items, maximum 50. Concurrent imports may shift offsets. Deduplicate by source, session and event. The rule-based `patterns` and `context` tools remain available.
+
+With consent, call `save_finding` with an observation, a proposed experiment and verified message references. For the imported demo, an example input is
+
+```json
+{"analyst":"reviewer","observation":"The developer corrected the package manager.","hypothesis":"Setup may skip lockfile inspection.","evidence":[{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"}],"counter_evidence":[],"experiment":"Inspect the lockfile before installing.","evaluation":"Check the next five installs for corrections."}
+```
+
+Cite at most 50 distinct visible events across both lists. A legacy `pattern_id` can substitute for supporting evidence. The server verifies identities, while the analyst assesses relevance. Use `retrospect review --project app --finding ID` to discuss, approve and later manually reassess a finding. Its ID occupies the existing `pattern_id` field in briefs. History entries with kind `finding` have no measured occurrence rate. Another agent can read `findings` and challenge the hypothesis. Analyst names are self-reported. Use host approval controls for writes.
+
+`retrospect findings --project app` lists these notes locally. They never enter `brief` automatically: use interactive review for user decisions. `clear-reviews` removes both findings and decisions. Session deletion does not erase separately saved notes. The server cannot select other projects, import files, approve plans or delete data.
 
 ## Coordinate agents with the skill
 

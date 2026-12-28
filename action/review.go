@@ -76,6 +76,7 @@ type Decision struct {
 type ReviewOptions struct {
 	ReportOptions
 	Coach, Pattern string
+	Finding        string
 	Save           func(project string, previous time.Time, d Decision) error
 }
 
@@ -98,7 +99,13 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	}
 	threshold := opts.Min
 	opts.Min = 1 // A trial can drop below the discovery threshold, including to zero.
-	result, err := Analyze(events, opts.ReportOptions)
+	var result Report
+	var err error
+	if opts.Finding != "" {
+		result.Patterns = []Pattern{{ID: opts.Pattern, Kind: "finding", Suggestion: opts.Finding}}
+	} else {
+		result, err = Analyze(events, opts.ReportOptions)
+	}
 	if err != nil {
 		return err
 	}
@@ -124,7 +131,7 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 		}
 		current := Decision{Pattern: p.ID, Kind: p.Kind, From: from, Until: opts.Until}
 		current.Prompts = len(prompts) - sort.Search(len(prompts), func(i int) bool { return !prompts[i].Before(from) })
-		if current.Prompts == 0 {
+		if current.Prompts == 0 && !(p.Kind == "finding" && last.Plan == "") {
 			fmt.Fprintf(out, "No new prompts to evaluate %q.\n", plain(last.Plan))
 			if opts.Pattern == "" || last.Plan == "" {
 				return nil
@@ -159,6 +166,9 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	if opts.Pattern != "" {
 		last := latest[opts.Pattern]
 		p, ok := byID[opts.Pattern]
+		if last.Kind == "finding" && opts.Finding == "" {
+			return errors.New("use review --finding ID")
+		}
 		if !ok && last.Plan == "" {
 			return errors.New("pattern not present in this window and no plan to revisit")
 		}
@@ -173,6 +183,9 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	// Always revisit ongoing trials before proposing new ones, even when
 	// their original pattern no longer appears in the current report.
 	for _, last := range history {
+		if last.Kind == "finding" {
+			continue
+		}
 		if !latest[last.Pattern].At.Equal(last.At) || (last.Action != "try" && last.Action != "revise") {
 			continue
 		}
@@ -205,7 +218,7 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision, examples []string, suggestion string) error {
 	out := d.out
 	trial := last.Plan != ""
-	if current.Prompts == 0 {
+	if current.Prompts == 0 && trial {
 		choice, err := d.choose("Stop this plan without evaluating it?", "stop", "skip")
 		if err != nil || choice == "skip" {
 			return err
@@ -217,9 +230,16 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 		}
 		return err
 	}
-	fmt.Fprintf(out, "\n%s: %d occurrences / %d project prompts\n", current.Kind, current.Hits, current.Prompts)
-	if trial {
-		fmt.Fprintf(out, "Experiment: %s\nWhy: %s\nBefore: %d / %d prompts. Since decision: %d / %d. Other changes may affect this rate.\n", plain(last.Plan), plain(last.Reason), last.Hits, last.Prompts, current.Hits, current.Prompts)
+	if current.Kind == "finding" {
+		fmt.Fprintf(out, "Agent finding (manual evaluation, no automatic occurrence count): %s\n", plain(suggestion))
+		if trial {
+			fmt.Fprintf(out, "Experiment: %s\nWhy: %s\nNew project prompts: %d\n", plain(last.Plan), plain(last.Reason), current.Prompts)
+		}
+	} else {
+		fmt.Fprintf(out, "\n%s: %d occurrences / %d project prompts\n", current.Kind, current.Hits, current.Prompts)
+		if trial {
+			fmt.Fprintf(out, "Experiment: %s\nWhy: %s\nBefore: %d / %d prompts. Since decision: %d / %d. Other changes may affect this rate.\n", plain(last.Plan), plain(last.Reason), last.Hits, last.Prompts, current.Hits, current.Prompts)
+		}
 	}
 	for _, example := range examples {
 		fmt.Fprintln(out, "  "+example)
@@ -262,7 +282,9 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 	if trial {
 		current.Action, err = d.choose("Decision", "keep", "revise", "stop", "skip")
 	} else {
-		fmt.Fprintf(out, "Candidate: %s\n", plain(suggestion))
+		if current.Kind != "finding" {
+			fmt.Fprintf(out, "Candidate: %s\n", plain(suggestion))
+		}
 		current.Action, err = d.choose("Try a change, mark normal, or defer?", "try", "normal", "skip")
 	}
 	if err != nil {
