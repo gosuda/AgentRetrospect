@@ -28,98 +28,18 @@ func analyze(t *testing.T, events []Event, opts ReportOptions) Report {
 	return r
 }
 
-func TestCrossSourceCorrectionAndReviewIdentity(t *testing.T) {
+func TestSessionCountsRespectSourcesAndOverlappingWindows(t *testing.T) {
 	events := []Event{
-		message(-24, "one", "s", "old", User, "No, use pnpm, not npm."),
-		message(-1, "two", "s", "old", User, "아니, npm 말고 pnpm 써줘"),
-		message(0, "one", "s", "new", User, "Please use pnpm instead of npm!"),
-		message(1, "two", "s", "other", User, "Use pnpm instead of npm"),
-		message(2, "two", "s", "reply", Assistant, "Use pnpm instead of npm"),
-		message(3, "two", "s", "opposite", User, "Use npm instead of pnpm"),
-		message(24, "two", "s", "outside", User, "Use pnpm instead of npm"),
+		message(-1, "one", "s", "1", User, "start"),
+		message(0, "one", "s", "1", Assistant, "done"),
+		message(1, "two", "s", "1", User, "another source"),
+		message(2, "two", "s", "2", User, "outside"),
 	}
-	events[3].Project = "other"
-	opts := ReportOptions{Project: "app", From: day, Until: day.Add(24 * time.Hour), CompareFrom: day.Add(-24 * time.Hour), CompareUntil: day}
-	r := analyze(t, events, opts)
-	if len(r.Patterns) != 1 {
-		t.Fatalf("expected one comparison-qualified correction: %+v", r.Patterns)
+	r := analyze(t, events, ReportOptions{Project: "app", From: day, Until: day.Add(2 * time.Hour), CompareFrom: day.Add(-time.Hour), CompareUntil: day.Add(time.Hour)})
+	if r.Current.Sessions != 2 || r.Current.Requests != 1 || r.Current.Replies != 1 ||
+		r.Comparison.Sessions != 1 || r.Comparison.Requests != 1 || r.Comparison.Replies != 1 {
+		t.Fatalf("wrong window counts: %+v %+v", r.Current, r.Comparison)
 	}
-	p := r.Patterns[0]
-	if p.Kind != "correction" || p.Current.Count != 1 || p.Comparison.Count != 2 || len(p.Evidence) != 3 {
-		t.Fatalf("wrong windows: %+v", p)
-	}
-	if p.Comparison.Sessions["one"]["s"] != 1 || p.Comparison.Sessions["two"]["s"] != 1 || p.Current.Sources["two"] != 0 {
-		t.Fatalf("sources or sessions conflated: %+v", p)
-	}
-	if p.Evidence[0].Window != "comparison" || p.Evidence[2].Turn != "new" || p.Evidence[2].Window != "current" {
-		t.Fatalf("wrong evidence: %+v", p.Evidence)
-	}
-	fresh := analyze(t, events[2:3], ReportOptions{Project: "app", Min: 1})
-	if len(fresh.Patterns) != 1 || fresh.Patterns[0].ID == "" || fresh.Patterns[0].ID != p.ID {
-		t.Fatalf("cannot track singleton across review windows: %+v", fresh)
-	}
-}
-
-func TestRequestFramesPreserveMeaningAndOverlap(t *testing.T) {
-	texts := []string{"Run the tests first.", "먼저 테스트를 실행해 주세요", "Could you please execute the test suite first?", "테스트부터 돌려줘", "Run tests before finishing.", "Do not run the tests first", "Run tool --Target", "Run tool --target"}
-	var events []Event
-	for i, text := range texts {
-		events = append(events, message(i, "one", fmt.Sprint(i), "1", User, text))
-	}
-	r := analyze(t, events, ReportOptions{Project: "app", CompareFrom: day.Add(time.Hour)})
-	if len(r.Patterns) != 1 {
-		t.Fatalf("unrelated requests combined: %+v", r.Patterns)
-	}
-	p := r.Patterns[0]
-	if p.Kind != "instruction" || p.Current.Count != 4 || p.Comparison.Count != 3 || len(p.Evidence) != 4 || p.Evidence[1].Window != "both" {
-		t.Fatalf("overlap should not duplicate evidence: %+v", p)
-	}
-}
-
-func TestRetryChainsAreSessionLocal(t *testing.T) {
-	events := []Event{
-		message(0, "one", "s", "1", User, "Fix the build"),
-		message(1, "two", "s", "1", User, "Fix the build"),
-		message(2, "one", "s", "1", Assistant, "done"),
-		message(3, "two", "s", "2", User, "Fix the build"), // no reply in this session
-		message(4, "one", "s", "2", User, "Please fix the build"),
-		message(5, "one", "s", "2", Assistant, "done"),
-		message(6, "one", "s", "3", User, "다시 해줘"),
-		message(7, "one", "s", "4", User, "Try again!"),
-		message(8, "one", "s", "5", User, "Update the example"),
-		message(9, "one", "s", "6", User, "Fix the build"),
-	}
-	r := analyze(t, events, ReportOptions{Project: "app"})
-	for _, p := range r.Patterns {
-		if p.Kind != "retry" {
-			continue
-		}
-		if p.Current.Count != 4 || p.Current.Sources["two"] != 0 || p.Evidence[0].ID != "0" || p.Evidence[3].ID != "7" {
-			t.Fatalf("wrong retry chain: %+v", p)
-		}
-		return
-	}
-	t.Fatal("missing retry chain")
-}
-
-func TestRetryDoesNotChangeAnotherWindowOrBranch(t *testing.T) {
-	events := []Event{
-		message(0, "one", "s", "1", User, "Fix the build"),
-		message(1, "one", "s", "other", Assistant, "Checking"),
-		message(2, "one", "s", "2", User, "Fix the build"),
-		message(24, "one", "s", "3", User, "Try again"),
-	}
-	opts := ReportOptions{Project: "app", Min: 1, From: day, Until: day.Add(24 * time.Hour), CompareFrom: day.Add(24 * time.Hour)}
-	r := analyze(t, events, opts)
-	for _, p := range r.Patterns {
-		if p.Kind == "retry" {
-			if p.Current.Count != 0 || p.Comparison.Count != 1 || len(p.Evidence) != 1 || p.Evidence[0].Turn != "3" {
-				t.Fatal(p)
-			}
-			return
-		}
-	}
-	t.Fatal("expected retry in the later window")
 }
 
 func TestRedactionPreservesOrdinaryRequests(t *testing.T) {
@@ -158,12 +78,12 @@ func TestUsageByTurnWithIncrementalEvents(t *testing.T) {
 	}
 }
 
-func TestMarkdownUsesOnlyLocalAnchorsAndSafeExcerpts(t *testing.T) {
+func TestReportsOmitTranscriptsAndPreviewBoundsText(t *testing.T) {
 	text := "[link](javascript:danger)\n<img src=x>\n# header\x1b" + strings.Repeat("한", 200)
 	e := message(0, "<source>", "s\n# heading", "`turn`", User, text)
 	a := message(1, "one", "s", "1", Assistant, "assistant-only")
 	var buf bytes.Buffer
-	opts := ReportOptions{Project: "app", Format: "json", Min: 1}
+	opts := ReportOptions{Project: "app", Format: "json"}
 	if err := WriteReport(&buf, []Event{e, a}, opts); err != nil {
 		t.Fatal(err)
 	}
@@ -174,9 +94,12 @@ func TestMarkdownUsesOnlyLocalAnchorsAndSafeExcerpts(t *testing.T) {
 	if r.Current.Usage.Measured != nil || r.Current.Usage.Estimated != nil || r.Current.Usage.UnknownTurns != 1 || !strings.Contains(buf.String(), `"measured":null`) {
 		t.Fatalf("unknown usage must not become zero: %s", buf.String())
 	}
-	hit := r.Patterns[0].Evidence[0]
-	if !strings.HasSuffix(hit.Excerpt, "…") || !utf8.ValidString(hit.Excerpt) || strings.Contains(hit.Excerpt, "\x1b") {
-		t.Fatalf("unsafe excerpt: %q", hit.Excerpt)
+	if strings.Contains(buf.String(), "javascript:danger") || strings.Contains(buf.String(), "assistant-only") {
+		t.Fatal("JSON report contains message content")
+	}
+	hit := Preview(e).Content
+	if !strings.HasSuffix(hit, "…") || !utf8.ValidString(hit) || strings.Contains(hit, "\x1b") {
+		t.Fatalf("unsafe excerpt: %q", hit)
 	}
 	buf.Reset()
 	opts.Format = "markdown"
@@ -189,8 +112,8 @@ func TestMarkdownUsesOnlyLocalAnchorsAndSafeExcerpts(t *testing.T) {
 			t.Fatalf("unsafe output %q: %s", bad, md)
 		}
 	}
-	if !strings.Contains(md, "](#"+hit.Anchor+")") || !strings.Contains(md, `<a id="`+hit.Anchor+`"></a>`) || !strings.Contains(md, day.Format(time.RFC3339)) {
-		t.Fatalf("missing local reference: %s", md)
+	if !strings.Contains(md, "Sessions: 2") || !strings.Contains(md, "Requests: 1") {
+		t.Fatalf("missing counts: %s", md)
 	}
 }
 

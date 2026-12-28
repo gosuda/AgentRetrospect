@@ -46,7 +46,7 @@ func TestJSONKVPrivacyAndDeletion(t *testing.T) {
 	if err := action.WriteReport(&out, rows, action.ReportOptions{Project: e.Project}); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(out.Bytes(), []byte("sampleCanary")) || !bytes.Contains(out.Bytes(), []byte("REDACTED")) {
+	if bytes.Contains(out.Bytes(), []byte("Run tests")) || !bytes.Contains([]byte(rows[0].Content), []byte("[REDACTED]")) {
 		t.Fatal(out.String())
 	}
 	db, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{ReadOnly: true})
@@ -94,22 +94,43 @@ func TestJSONKVPrivacyAndDeletion(t *testing.T) {
 	}
 }
 
-func TestConcurrentDecisionCannotSupersedeNewPlan(t *testing.T) {
-	s, err := store.Open(t.TempDir())
+func TestLegacyRecordsRemainReadableWithoutRevivingWithdrawnPlans(t *testing.T) {
+	dir := t.TempDir()
+	s, err := store.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := action.Decision{Pattern: "test", At: time.Unix(100, 0), Action: "try", Plan: "Run tests", Reason: "password=secretCanary"}
-	if err := s.SaveDecision("p", time.Time{}, d); err != nil {
+	db, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	d.At = d.At.Add(time.Hour)
-	d.Action = "stop"
-	if err := s.SaveDecision("p", time.Time{}, d); err == nil {
-		t.Fatal("accepted stale decision")
+	for key, value := range map[string]string{
+		`["review","p","1"]`:      `{"pattern_id":"a","action":"try","plan":"old"}`,
+		`["review","p","2"]`:      `{"pattern_id":"a","action":"stop"}`,
+		`["review","p","3"]`:      `{"pattern_id":"b","action":"keep","plan":"active","reason":"private"}`,
+		`["finding","p","1","f"]`: `{"id":"f","observation":"one-off","pattern_id":"a","hypothesis":"uncertain"}`,
+	} {
+		if err := db.Set([]byte(key), []byte(value), pebble.Sync); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := s.Brief("p")
+	if err != nil || len(plans) != 1 || plans[0].Plan != "active" {
+		t.Fatal(plans, err)
+	}
+	data, err := json.Marshal(plans)
+	if err != nil || bytes.Contains(data, []byte("private")) {
+		t.Fatal(string(data), err)
 	}
 	history, err := s.History("p")
-	if err != nil || len(history) != 1 || history[0].Action != "try" || history[0].Reason != "[REDACTED]" {
+	if err != nil || len(history) != 3 || !bytes.Contains(history[2], []byte("private")) {
 		t.Fatal(history, err)
+	}
+	notes, err := s.Notes("p")
+	if err != nil || len(notes) != 1 || notes[0].Text != "one-off" || !bytes.Contains(notes[0].Legacy, []byte("uncertain")) {
+		t.Fatal(notes, err)
 	}
 }

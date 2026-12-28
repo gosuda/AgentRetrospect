@@ -1,14 +1,10 @@
 package action
 
 import (
-	"cmp"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 	"time"
 )
@@ -17,21 +13,21 @@ type ReportOptions struct {
 	Project                                string
 	From, Until, CompareFrom, CompareUntil time.Time
 	Format                                 string
-	Min                                    int
 }
 
 type Report struct {
-	Project    string    `json:"project_id"`
-	Current    window    `json:"current"`
-	Comparison *window   `json:"comparison,omitempty"`
-	Min        int       `json:"min_occurrences"`
-	Patterns   []Pattern `json:"patterns"`
-	Note       string    `json:"note"`
+	Project    string  `json:"project_id"`
+	Current    window  `json:"current"`
+	Comparison *window `json:"comparison,omitempty"`
+	Note       string  `json:"note"`
 }
 
 type window struct {
 	From        time.Time      `json:"from,omitzero"`
 	Until       time.Time      `json:"until,omitzero"`
+	Requests    int            `json:"requests"`
+	Replies     int            `json:"replies"`
+	Sessions    int            `json:"sessions"`
 	TimeOrigins map[string]int `json:"time_origins"`
 	Usage       usage          `json:"usage"`
 }
@@ -134,84 +130,7 @@ func (r *Report) countUsage(turns map[turnID]*turn) error {
 
 func idOf(e *Event) turnID { return turnID{session{e.Source, e.Session}, e.Turn} }
 
-type Pattern struct {
-	ID         string     `json:"id"`
-	Kind       string     `json:"kind"`
-	Current    Frequency  `json:"current"`
-	Comparison *Frequency `json:"comparison,omitempty"`
-	Evidence   []Evidence `json:"evidence"`
-}
-
-type Frequency struct {
-	Count    int                       `json:"count"`
-	Sources  map[string]int            `json:"sources"`
-	Sessions map[string]map[string]int `json:"sessions"` // source -> session ID -> count
-}
-
-func newFrequency() Frequency {
-	return Frequency{Sources: make(map[string]int), Sessions: make(map[string]map[string]int)}
-}
-
-func (f *Frequency) add(e *Event) {
-	f.Count++
-	f.Sources[e.Source]++
-	if f.Sessions[e.Source] == nil {
-		f.Sessions[e.Source] = make(map[string]int)
-	}
-	f.Sessions[e.Source][e.Session]++
-}
-
-type Evidence struct {
-	Anchor  string    `json:"anchor"`
-	Window  string    `json:"window"`
-	Source  string    `json:"source"`
-	Session string    `json:"session_id"`
-	Turn    string    `json:"turn_id"`
-	ID      string    `json:"event_id"`
-	Time    time.Time `json:"timestamp"`
-	Excerpt string    `json:"excerpt"`
-}
-
-func (r *Report) addPattern(g *group) {
-	if len(g.hits) < r.Min {
-		return
-	}
-	p := Pattern{Kind: g.kind, Current: newFrequency()}
-	if r.Comparison != nil {
-		f := newFrequency()
-		p.Comparison = &f
-	}
-	for _, e := range g.hits {
-		if e.in&inCurrent != 0 {
-			p.Current.add(e.Event)
-		}
-		if e.in&inComparison != 0 {
-			p.Comparison.add(e.Event)
-		}
-	}
-	if p.Current.Count < r.Min && (p.Comparison == nil || p.Comparison.Count < r.Min) {
-		return
-	}
-	// A review survives changing date ranges, counts, and example selection.
-	p.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(r.Project+"\x00"+g.kind+"\x00"+g.text)))
-	p.Evidence = make([]Evidence, 0, len(g.hits))
-	for _, e := range g.hits {
-		label := "current"
-		if e.in&inComparison != 0 {
-			if e.in&inCurrent != 0 {
-				label = "both"
-			} else {
-				label = "comparison"
-			}
-		}
-		p.Evidence = append(p.Evidence, Evidence{Window: label, Source: e.Source, Session: e.Session, Turn: e.Turn, ID: e.ID, Time: e.Time.UTC(), Excerpt: excerpt(e.Content)})
-	}
-	r.Patterns = append(r.Patterns, p)
-}
-
-// Analyze expects deduplicated events in conversation order. Windows are half-open;
-// a zero bound is open, and a nonzero CompareFrom enables comparison. A pattern
-// qualifies if it reaches Min (default 2) in either window independently.
+// Analyze expects deduplicated events in conversation order. Windows are half-open.
 func Analyze(events []Event, opts ReportOptions) (Report, error) {
 	return AnalyzeStream(func(yield func(Event) error) error {
 		for _, e := range events {
@@ -228,26 +147,21 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 	if strings.TrimSpace(opts.Project) == "" {
 		return Report{}, errors.New("report requires one project")
 	}
-	if opts.Min < 0 {
-		return Report{}, errors.New("invalid minimum occurrence count")
-	}
-	if opts.Min == 0 {
-		opts.Min = 2
-	}
 	if (!opts.From.IsZero() && !opts.Until.IsZero() && !opts.From.Before(opts.Until)) ||
 		(!opts.CompareUntil.IsZero() && (opts.CompareFrom.IsZero() || !opts.CompareFrom.Before(opts.CompareUntil))) {
 		return Report{}, errors.New("invalid report interval")
 	}
 	r := Report{
-		Project: opts.Project, Min: opts.Min, Patterns: []Pattern{},
+		Project: opts.Project,
 		Current: window{From: opts.From.UTC(), Until: opts.Until.UTC()},
-		Note:    "Patterns are review candidates, not proof of waste. Retry counts include the initial attempt. A turn may have both measured and estimated increments; unknown means no usage was recorded.",
+		Note:    "A turn may have both measured and estimated increments; unknown means no usage was recorded.",
 	}
 	if !opts.CompareFrom.IsZero() {
 		r.Comparison = &window{From: opts.CompareFrom.UTC(), Until: opts.CompareUntil.UTC()}
 	}
 	turns := make(map[turnID]*turn)
-	d := newDetector()
+	current := make(map[session]bool)
+	comparison := make(map[session]bool)
 	err := scan(func(event Event) error {
 		e := &event
 		if e.Project != opts.Project {
@@ -260,16 +174,12 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 			}
 			turns[id].observe(event)
 		}
-		var in windows
 		if r.Current.contains(e.Time) {
-			r.Current.countClock(event)
-			in |= inCurrent
+			r.Current.count(event, current)
 		}
 		if r.Comparison.contains(e.Time) {
-			r.Comparison.countClock(event)
-			in |= inComparison
+			r.Comparison.count(event, comparison)
 		}
-		d.observe(e, in)
 		return nil
 	})
 	if err != nil {
@@ -277,20 +187,6 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 	}
 	if err := r.countUsage(turns); err != nil {
 		return Report{}, err
-	}
-	for _, g := range d.groups {
-		r.addPattern(g)
-	}
-	slices.SortStableFunc(r.Patterns, func(a, b Pattern) int {
-		if n := cmp.Compare(b.Current.Count, a.Current.Count); n != 0 || a.Comparison == nil {
-			return n
-		}
-		return cmp.Compare(b.Comparison.Count, a.Comparison.Count)
-	})
-	for i, p := range r.Patterns {
-		for j := range p.Evidence {
-			p.Evidence[j].Anchor = fmt.Sprintf("evidence-%d-%d", i+1, j+1)
-		}
 	}
 	return r, nil
 }
@@ -314,7 +210,15 @@ func (r Report) Write(w io.Writer, format string) error {
 	return r.markdown(w)
 }
 
-func (w *window) countClock(e Event) {
+func (w *window) count(e Event, sessions map[session]bool) {
+	sessions[session{e.Source, e.Session}] = true
+	w.Sessions = len(sessions)
+	switch e.Type {
+	case User:
+		w.Requests++
+	case Assistant:
+		w.Replies++
+	}
 	if w.TimeOrigins == nil {
 		w.TimeOrigins = map[string]int{}
 	}

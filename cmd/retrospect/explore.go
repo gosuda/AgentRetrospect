@@ -31,8 +31,9 @@ type browse struct {
 }
 type searchQuery struct {
 	browse
-	Text string `json:"text"`
-	Role string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
+	Text    string `json:"text,omitempty"`
+	Role    string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
+	Context bool   `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
 }
 type turnsQuery struct {
 	browse
@@ -204,21 +205,21 @@ type exchange struct {
 	Next     *action.Event `json:"next_request,omitempty"`
 }
 
-func loadContext(db store.Store, opts action.ReportOptions, pattern, text string, limit int) (any, error) {
-	if (pattern == "") == (strings.TrimSpace(text) == "") || limit < 1 || limit > 50 {
-		return nil, errors.New("supply either text or a pattern ID and a limit of 1-50")
+func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
+	if strings.TrimSpace(q.Text) == "" || q.Offset != 0 {
+		return nil, errors.New("context requires text and does not support offset")
 	}
-	if pattern != "" {
-		events, err := db.Events(opts.Project)
-		if err != nil {
-			return nil, err
-		}
-		return action.Context(events, opts, pattern, limit)
+	if q.Limit == 0 {
+		q.Limit = 6
 	}
-	if !opts.Until.IsZero() && !opts.From.Before(opts.Until) {
-		return nil, errors.New("use increasing dates")
+	limit, err := q.size()
+	if err != nil {
+		return nil, err
 	}
-	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(text))
+	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
+		return nil, errors.New("use role user or assistant")
+	}
+	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
 	if err != nil {
 		return nil, errors.New("invalid search text")
 	}
@@ -231,8 +232,8 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 	sessions := make(map[[2]string]*cursor)
 	recent := make([]*exchange, 0, limit)
 	count := 0
-	err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
-		if e.Type == action.UsageOnly {
+	err = q.walk(db, project, func(e action.Event) error {
+		if e.Type == action.UsageOnly || q.Session != "" && e.Session != q.Session {
 			return nil
 		}
 		key := [2]string{e.Source, e.Session}
@@ -241,7 +242,10 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 			c = &cursor{current: &exchange{}}
 			sessions[key] = c
 		}
-		loc := match.FindStringIndex(e.Content)
+		var loc []int
+		if q.Role == "" || e.Type == q.Role+"_message" {
+			loc = match.FindStringIndex(e.Content)
+		}
 		if loc != nil {
 			e = previewAt(e, loc[0])
 		} else {
@@ -276,7 +280,7 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, store.ErrNoEvents) {
+	if err != nil {
 		return nil, err
 	}
 	if count > limit {
@@ -359,17 +363,14 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		})
 		return out, err
 	})
-	register(s, "search", "Search visible messages by case-insensitive literal text. Returns excerpts around each message's first match.", func(q searchQuery) (any, error) {
-		if strings.TrimSpace(q.Text) == "" {
-			return nil, errors.New("supply text")
+	register(s, "search", "Search case-insensitive literal text or browse a source and session_id. Set context=true with text for recent exchanges (no offset). Role filters matches, not surrounding messages.", func(q searchQuery) (any, error) {
+		if q.Context {
+			return q.exchanges(db, project)
+		}
+		if strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
+			return nil, errors.New("supply text or source and session_id")
 		}
 		return q.messages(db, project, nil)
-	})
-	register(s, "read_session", "Read chronological message excerpts. Requires source and session_id.", func(q browse) (any, error) {
-		if q.Source == "" || q.Session == "" {
-			return nil, errors.New("supply source and session_id")
-		}
-		return (searchQuery{browse: q}).messages(db, project, nil)
 	})
 	register(s, "read_turns", "Read sanitized messages for 1-50 turn_ids in a source and session_id. Join consecutive chunks with the same event_id across pages.", func(q turnsQuery) (any, error) {
 		if q.Source == "" || q.Session == "" || len(q.Turns) < 1 || len(q.Turns) > 50 {

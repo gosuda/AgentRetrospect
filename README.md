@@ -82,49 +82,39 @@ Try asking your agent to investigate an interruption in your workflow:
 
 The first case suggests work the agent could take over. The second is a reason to keep the feedback loop short.
 
-| Question | MCP tools |
+The default server exposes seven tools:
+
+| Tool | Use |
 | --- | --- |
-| What's available, and what's missing? | `overview`, `list_sessions`, `sample` |
-| Where did we discuss this? | `search` with `text` and optional `role` |
-| What happened before and after? | `context` with `text` for surrounding exchanges, `read_session` for excerpts, `read_turns` for full messages |
-| Did similar wording recur? | `patterns`, `context` |
-| How did a theme change? | `annotations`, `trends`; `annotate` to label selected requests |
-| What did we learn? | `findings`, `save_finding` |
-| What did the developer actually approve? | `brief`, `experiments` |
-| What guidance can the agent use? | `playbook` (default: `retrospect`), or `playbook` with `{"name":"career"}` |
+| `overview` | Count visible messages, sessions and usage records by source. |
+| `list_sessions` | Page through sessions in a time window. |
+| `search` | Find literal text, see surrounding exchanges or browse a session. |
+| `read_turns` | Retrieve full sanitized messages by turn ID. |
+| `sample` | Draw a uniform sample of user requests without replacement. |
+| `notes` | Read saved observations, including earlier findings. |
+| `save_note` | Append an observation citing messages in this project. |
 
-Discovery and message tools accept `source`, `from` and `until`. For paged results, pass `next_offset` as `offset`. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets. A sample can suggest a question, not establish a frequency.
+Discovery and message tools accept `source`, `from` and `until`. Pass `next_offset` as `offset` for paged results. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets.
 
-### Optional skills
+### Search with context
 
-The [retrospective skill](skill/agent-retrospect/SKILL.md) helps an agent investigate open questions. The [career skill](skill/agent-retrospect-career/SKILL.md) separates demonstrated skills from preferred work and private reflection from a public resume. For example:
+Use `search` with `{"text":"lockfile","context":true}` or run `retrospect context --project sample --text lockfile`. The result counts matching turns and returns the latest six examples by default, newest first. Each includes the previous reply, request, last reply and next request when available within the session and date window. Use `limit` (1–50), not `offset`. A `role` filter applies to matches, not their neighbors.
 
-> Which problems do I choose to revisit across projects? Look for a counterexample. Then draft a resume section from work I can substantiate, without assuming I want a job in every technology I've used.
+For chronological excerpts, omit `context`. Supply `text` to search or just `source` and `session_id` to browse a session.
 
-```sh
-retrospect skill
-retrospect skill career
-retrospect skill --install "$HOME/.agents/skills"
-retrospect skill career --install "$HOME/.agents/skills"
-```
+### Save an observation
 
-Printing or installing a skill distributes instructions, not transcripts. Each gets its own `SKILL.md` under the selected directory. Existing files are never overwritten. Installation grants no permissions.
-
-## Keep interpretations optional
-
-Sometimes the conversation itself answers the question. Save a finding when it will spare someone another investigation. Use labels when you need counts. Share an approved plan when another agent needs to act on it. These tools work independently.
-
-### Remember an observation
-
-If an insight will matter later, keep the evidence that could change your mind. With consent, an MCP client can call `save_finding` directly without a matching pattern, label or proposed experiment:
+With permission, call `save_note` with free text and the references that support it:
 
 ```json
-{"analyst":"reviewer","observation":"The setup reply mentions checking the lockfile. The next request is from another session.","evidence":[{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"a1"},{"source":"demo","session_id":"lint","turn_id":"t2","event_id":"u2"}]}
+{"text":"The setup reply mentions checking the lockfile. The next request is from another session.","evidence":[{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"a1"},{"source":"demo","session_id":"lint","turn_id":"t2","event_id":"u2"}]}
 ```
 
-The server verifies the project and message references, not the interpretation. `analyst` is self-reported. Add `counter_evidence`, `hypothesis`, `experiment` or `evaluation` when useful. A verified `pattern_id` can stand in for supporting references. Supply at most 50 unique references across both lists. Use `retrospect findings --project sample` to read notes. Findings never enter `brief` automatically.
+The server masks known secrets and checks that 1–50 distinct references resolve to visible messages in the project. It does not verify the interpretation. Notes are append-only through MCP and never become approved instructions. Use `retrospect notes --project sample` to read them locally. Session deletion can leave references unresolved.
 
-### Compare a theme over time
+### Optional labels and trends
+
+CLI label commands are always available. To expose `annotate`, `annotations` and `trends` in MCP, start the server with `retrospect mcp --project app --annotations`. The default server cannot write labels.
 
 Choose dimensions **after** seeing the evidence. For example, the distinction between a local convention and an external contract might be more informative than a generic task type. `retrospect annotations --project sample --unclassified` lists candidate request references. Save a batch like this as `labels.json` outside the repository:
 
@@ -143,32 +133,21 @@ retrospect trends --project sample --interval week --label topic=tooling
 - Use lowercase slugs for dimension names and values (same syntax as source names), with 1–16 distinct values per dimension. Keep private text out of labels. `--label dimension=value` is repeatable. `--task`, `--intent`, `--topic`, `--principle` and `--stance` are convenient filters for common dimensions. All supplied values must match. MCP accepts the same `labels` object for filtering.
 - Both queries accept source and date filters. `annotations` pages through references with `--offset` and `--limit`. `trends` groups by UTC `day`, ISO `week`, `month` (default), `quarter`, `year` or `all`, then source. Each group shows `requests`, `classified` (any labels), `matched` and per-label `counts` among matches. With no label filters, all requests match. Counts can overlap. Missing periods mean no observations, and partial labeling is not evidence of low interest.
 
-### Investigate repeated requests
-
-For a single decision, `context --text TERM` searches requests and replies directly, without a report. It returns the number of matching turns and the latest six examples by default, newest first. Each includes the preceding reply, request, last reply and next request when available within the session and date window. A follow-up is not necessarily a correction. Use a distinctive literal term, such as a function name. The CLI does not infer intent or monitor your editor.
-
-For recurring language, reports provide counts and evidence rather than generating rules. The former `suggestion` field has been removed from pattern JSON.
+## Compare activity and usage
 
 ```sh
-retrospect report --project sample --format json --min 1
+retrospect report --project sample --format json
 retrospect report --project sample --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
-retrospect context --project sample --pattern PATTERN_ID --limit 6
 ```
 
-Reports detect repeated wording, corrections and retries. They recognize common English and Korean request forms, not arbitrary semantic equivalence. A retry chain stays within a source and session and includes the initial attempt. The default threshold is two occurrences in either window. Markdown links lead to excerpts; JSON includes stable project-scoped IDs. `context` samples adjacent replies. Reports scan across date boundaries for retry context and delayed usage; the first ordered read builds a local timeline index.
+Reports count sessions (distinct source and session ID pairs), user requests, assistant messages, timestamp origins and token usage. They contain no conversation excerpts or inferred intent. The first ordered read builds a local timeline index. Reports scan across date boundaries to account for delayed usage.
 
-### Try a change only when it helps
+## Upgrading from the review workflow
 
-```sh
-retrospect review --project sample
-retrospect review --project sample --finding FINDING_ID
-retrospect brief --project sample
-retrospect history --project sample
-```
-
-`review` is an opt-in conversation about a pattern or a saved finding. Mark intentional repetition `normal` or `try` a reversible change. `/skip` defers and `/quit` exits. Only an explicit `yes` saves a decision. `brief` shares active and retained plans without private rationale or excerpts. Revisit with `--pattern ID` or `--finding ID` to `keep`, `revise` or `stop`. Pattern comparisons use the decision time, not proof that the change was applied. Findings require manual reassessment.
-
-Optional `--coach /path/to/trusted-program` enables `/ask QUESTION` during review. Only `/ask` sends the displayed evidence and discussion as JSON on stdin. The executable runs with your privileges, without a shell, and may send data outside your machine. Timeout: 60 seconds; reply limit: 64 KiB. Its advice is not approval.
+- Use `explore` and `context --text` instead of `report --min` and `context --pattern`. Pattern IDs and classifications are no longer generated. MCP `search` replaces `read_session` and `context`.
+- Use `notes` and `save_note` instead of `findings` and `save_finding`. Earlier findings appear as notes with their original record under `legacy`; pattern-only findings may lack message references. Existing records are not rewritten.
+- `retrospect history --project app` exports earlier review decisions, including private rationale. `retrospect brief --project app` lists only previously approved active plans. These are read-only CLI views. The interactive `review`, external coach, and MCP `experiments` and `brief` tools have been removed. Manage new project instructions in your usual workflow.
+- Skills are optional files, not embedded in the binary or exposed by MCP. Instead of `retrospect skill` or `playbook`, copy the [retrospective](skill/agent-retrospect/SKILL.md) or [career](skill/agent-retrospect-career/SKILL.md) skill directory to your host's skills folder. Check for local edits before replacing an existing copy.
 
 ## Collect selected conversations
 
@@ -234,7 +213,7 @@ retrospect clear-reviews --project app
 retrospect clear-annotations --project app
 ```
 
-Exclusions match exact project and workspace strings before and after mapping. They block new imports, not access to stored records. Session deletion leaves an ID marker to prevent replay. `clear-reviews` removes findings and decisions but preserves labels. `clear-annotations` removes only the selected project's labels, leaving messages, findings and decisions intact. Neither modifies original files or exported reports. Logical deletion does not erase backups or old storage pages.
+Exclusions match exact project and workspace strings before and after mapping. They block new imports, not access to stored records. Session deletion leaves an ID marker to prevent replay. **`clear-reviews` removes all notes, earlier findings and decisions** for the project but preserves labels. `clear-annotations` removes only labels, leaving messages, notes and decisions intact. Neither modifies original files or exported reports. Logical deletion does not erase backups or old storage pages.
 
 Known credential formats and common secret assignments are masked before persistence. Sensitive identifiers are rejected rather than merged. Redaction is best-effort, **not encryption**. Review excerpts and reports before sharing them. Third-party producers are responsible for selecting visible text.
 

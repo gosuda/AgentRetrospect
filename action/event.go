@@ -1,4 +1,4 @@
-// Package action normalizes events, analyzes patterns and conducts workflow reviews.
+// Package action normalizes events and summarizes usage.
 package action
 
 import "time"

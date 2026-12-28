@@ -90,16 +90,13 @@ func TestNativeTranscriptFlows(t *testing.T) {
 			if err := json.Unmarshal([]byte(invoke(t, "", "report", "--project", "app", "--format", "json")), &report); err != nil {
 				t.Fatal(err)
 			}
-			for _, p := range report.Patterns {
-				if p.Kind == "correction" && p.Current.Count == 2 {
-					got := invoke(t, "", "context", "--project", "app", "--pattern", p.ID)
-					if !strings.Contains(got, "pnpm") || !strings.Contains(got, "last_reply") {
-						t.Fatal(got)
-					}
-					return
-				}
+			if report.Current.Requests != 2 || report.Current.Sessions != 1 {
+				t.Fatal(report)
 			}
-			t.Fatal(report)
+			got := invoke(t, "", "context", "--project", "app", "--text", "pnpm")
+			if !strings.Contains(got, `"matched_turns":2`) || !strings.Contains(got, "last_reply") {
+				t.Fatal(got)
+			}
 		})
 	}
 }

@@ -19,64 +19,66 @@ type EventRef struct {
 	ID      string `json:"event_id"`
 }
 
-type Finding struct {
-	ID              string     `json:"id,omitempty"`
-	Hypothesis      string     `json:"hypothesis,omitempty"`
-	Evaluation      string     `json:"evaluation,omitempty"`
-	Evidence        []EventRef `json:"evidence,omitempty"`
-	CounterEvidence []EventRef `json:"counter_evidence,omitempty"`
-	Pattern         string     `json:"pattern_id,omitempty"`
-	Analyst         string     `json:"analyst"`
-	Observation     string     `json:"observation"`
-	Experiment      string     `json:"experiment,omitempty"`
-	At              time.Time  `json:"recorded_at"`
+type NoteInput struct {
+	Text     string     `json:"text"`
+	Evidence []EventRef `json:"evidence"`
 }
 
-func (s Store) SaveFinding(project string, f Finding) (Finding, error) {
-	if !action.ValidID(project) || (f.Pattern != "" && !action.ValidID(f.Pattern)) || !action.ValidID(f.Analyst) || strings.TrimSpace(f.Observation) == "" || len(f.Observation)+len(f.Experiment)+len(f.Hypothesis)+len(f.Evaluation) > 8192 {
-		return Finding{}, errors.New("provide analyst and observation with valid identifiers (8192 bytes combined)")
+type Note struct {
+	NoteInput
+	ID     string          `json:"id"`
+	At     time.Time       `json:"recorded_at"`
+	Legacy json.RawMessage `json:"legacy,omitempty"`
+}
+
+// SaveNote appends a note only if every reference resolves in this project.
+func (s Store) SaveNote(project string, input NoteInput) (Note, error) {
+	if !action.ValidID(project) || strings.TrimSpace(input.Text) == "" || len(input.Text) > 8192 || len(input.Evidence) == 0 || len(input.Evidence) > 50 {
+		return Note{}, errors.New("provide a project, text (1-8192 bytes) and 1-50 message references")
 	}
-	if f.Pattern == "" && len(f.Evidence) == 0 || len(f.Evidence)+len(f.CounterEvidence) > 50 {
-		return Finding{}, errors.New("provide supporting evidence or a pattern ID and at most 50 total references")
-	}
-	f.ID = "finding-" + rand.Text()
-	f.Hypothesis = action.Redact(f.Hypothesis)
-	f.Evaluation = action.Redact(f.Evaluation)
-	f.Observation = action.Redact(f.Observation)
-	f.Experiment = action.Redact(f.Experiment)
-	f.At = time.Now().UTC()
+	input.Text = action.Redact(input.Text)
+	n := Note{NoteInput: input, ID: "note-" + rand.Text(), At: time.Now().UTC()}
 	err := s.update(func(b *pebble.Batch) error {
-		seen := map[EventRef]bool{}
-		for _, refs := range [][]EventRef{f.Evidence, f.CounterEvidence} {
-			for _, ref := range refs {
-				if seen[ref] || !action.ValidSource(ref.Source) || !action.ValidID(ref.Session) || !action.ValidID(ref.Turn) || !action.ValidID(ref.ID) {
-					return errors.New("invalid or duplicate evidence")
-				}
-				seen[ref] = true
-				var row record
-				ok, err := get(b, key("event", project, ref.Source, ref.Session, ref.ID), &row)
-				if err != nil {
-					return err
-				}
-				if !ok || row.Turn != ref.Turn || row.Type == action.UsageOnly {
-					return errors.New("evidence does not match a visible message in this project")
-				}
+		seen := make(map[EventRef]bool, len(input.Evidence))
+		for _, ref := range input.Evidence {
+			if seen[ref] || !action.ValidSource(ref.Source) || !action.ValidID(ref.Session) || !action.ValidID(ref.Turn) || !action.ValidID(ref.ID) {
+				return errors.New("invalid or duplicate evidence")
 			}
-		}
-		return put(b, key("finding", project, f.At.Format("2006-01-02T15:04:05.000000000Z"), f.ID), f)
-	})
-	return f, err
-}
-
-func (s Store) Findings(project string) ([]Finding, error) {
-	out := []Finding{}
-	err := s.view(func(db *pebble.DB) error {
-		return scan(db, []string{"finding", project}, func(_, v []byte) error {
-			var f Finding
-			if err := json.Unmarshal(v, &f); err != nil {
+			seen[ref] = true
+			var row record
+			ok, err := get(b, key("event", project, ref.Source, ref.Session, ref.ID), &row)
+			if err != nil {
 				return err
 			}
-			out = append(out, f)
+			if !ok || row.Turn != ref.Turn || row.Type == action.UsageOnly {
+				return errors.New("evidence does not match a visible message in this project")
+			}
+		}
+		return put(b, key("finding", project, n.At.Format("2006-01-02T15:04:05.000000000Z"), n.ID), n)
+	})
+	if err != nil {
+		return Note{}, err
+	}
+	return n, nil
+}
+
+// Notes keeps the original key order and exposes prior findings without rewriting them.
+func (s Store) Notes(project string) ([]Note, error) {
+	out := []Note{}
+	err := s.view(func(db *pebble.DB) error {
+		return scan(db, []string{"finding", project}, func(_, v []byte) error {
+			var row struct {
+				Note
+				Observation string `json:"observation"`
+			}
+			if err := json.Unmarshal(v, &row); err != nil {
+				return err
+			}
+			if row.Observation != "" {
+				row.Text = row.Observation
+				row.Legacy = append(json.RawMessage(nil), v...)
+			}
+			out = append(out, row.Note)
 			return nil
 		})
 	})

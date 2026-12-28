@@ -2,14 +2,15 @@ package main
 
 import (
 	"encoding/json"
-	"github.com/gosuda/AgentRetrospect/store"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/gosuda/AgentRetrospect/store"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestMCPHandoff(t *testing.T) {
+func TestMCPProjectEvidence(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("RETROSPECT_HOME", dir)
 	invoke(t, "", "enable", "demo")
@@ -19,9 +20,9 @@ func TestMCPHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	connect := func(project string) *mcp.ClientSession {
+	connect := func(project string, annotations bool) *mcp.ClientSession {
 		a, b := mcp.NewInMemoryTransports()
-		ss, err := server(db, project).Connect(ctx, a, nil)
+		ss, err := server(db, project, annotations).Connect(ctx, a, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,7 +42,7 @@ func TestMCPHandoff(t *testing.T) {
 		}
 		return r.Content[0].(*mcp.TextContent).Text
 	}
-	a := connect("sample")
+	a := connect("sample", true)
 	reject := func(tool string, args map[string]any) {
 		t.Helper()
 		r, err := a.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -49,13 +50,6 @@ func TestMCPHandoff(t *testing.T) {
 			t.Fatal(tool, err, r)
 		}
 	}
-	var core, career string
-	if json.Unmarshal([]byte(call(a, "playbook", nil)), &core) != nil ||
-		json.Unmarshal([]byte(call(a, "playbook", map[string]any{"name": "career"})), &career) != nil ||
-		core != invoke(t, "", "skill") || career != invoke(t, "", "skill", "career") {
-		t.Fatal("wrong playbook")
-	}
-	reject("playbook", map[string]any{"name": "unknown"})
 	labels := map[string][]string{"task": {"setup"}, "topic": {"dependencies", "tooling"}, "intent": {"correction"}}
 	first := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
 	batch := map[string]any{"items": []store.Annotation{{Ref: first, Labels: labels}}}
@@ -86,7 +80,7 @@ func TestMCPHandoff(t *testing.T) {
 	if got := call(a, "search", map[string]any{"text": "LOCKFILE"}); !strings.Contains(got, "a1") || strings.Contains(got, "a2") {
 		t.Fatal(got)
 	}
-	if got := call(a, "read_session", map[string]any{"source": "demo", "session_id": "setup", "offset": 1}); !strings.Contains(got, "a1") || strings.Contains(got, "u1") {
+	if got := call(a, "search", map[string]any{"source": "demo", "session_id": "setup", "offset": 1}); !strings.Contains(got, "a1") || strings.Contains(got, "u1") {
 		t.Fatal(got)
 	}
 	if got := call(a, "read_turns", map[string]any{"source": "demo", "session_id": "lint", "turn_ids": []string{"t2"}}); !strings.Contains(got, "u2") || strings.Contains(got, "u1") {
@@ -99,8 +93,12 @@ func TestMCPHandoff(t *testing.T) {
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"e","timestamp":"2026-02-01T00:00:00Z","type":"user_message","content":"`+long+`"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
-	reader := connect("long")
-	packet := call(reader, "context", map[string]any{"text": "API.V2"})
+	reader := connect("long", false)
+	reject("search", map[string]any{"context": true, "text": "pnpm", "offset": 1})
+	if got := call(reader, "search", map[string]any{"text": "API.V2", "context": true, "role": "user"}); !strings.Contains(got, `"matched_turns":0`) {
+		t.Fatal(got)
+	}
+	packet := call(reader, "search", map[string]any{"text": "API.V2", "context": true, "role": "assistant"})
 	if !strings.Contains(packet, "api.v2 적용") || !strings.Contains(packet, "Keep the public API") || !strings.Contains(packet, `"matched_turns":1`) {
 		t.Fatal(packet)
 	}
@@ -139,59 +137,30 @@ func TestMCPHandoff(t *testing.T) {
 		t.Fatal("chunk boundary changed message")
 	}
 	ref := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "a1"}
-	observation := call(a, "save_finding", map[string]any{"analyst": "reader", "observation": "The reply mentions the lockfile.", "evidence": []store.EventRef{ref}})
-	var standalone store.Finding
-	if json.Unmarshal([]byte(observation), &standalone) != nil || standalone.ID == "" || call(a, "brief", nil) != "[]" {
-		t.Fatal(observation)
-	}
-	if text := invoke(t, "/skip\n", "review", "--project", "sample", "--finding", standalone.ID); !strings.Contains(text, standalone.Observation) || strings.Contains(text, "Proposed experiment:") {
-		t.Fatal(text)
-	}
-	note := map[string]any{"analyst": "observer", "observation": "checked lockfile", "experiment": "try earlier", "evidence": []store.EventRef{ref}, "hypothesis": "password=hiddenValue"}
-	invalid := func(c *mcp.ClientSession) {
-		r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "save_finding", Arguments: note})
-		if err != nil || !r.IsError {
-			t.Fatal("accepted invalid evidence", err, r)
-		}
-	}
-	invalid(connect("other"))
-	note["counter_evidence"] = []store.EventRef{ref}
-	invalid(a)
-	ref.ID = "missing"
-	note["counter_evidence"] = []store.EventRef{ref}
-	invalid(a)
-	delete(note, "counter_evidence")
-	var f store.Finding
-	result := call(a, "save_finding", note)
-	if json.Unmarshal([]byte(result), &f) != nil || f.ID == "" || strings.Contains(result, "hiddenValue") || call(a, "brief", nil) != "[]" {
-		t.Fatal(result)
-	}
-	review := []string{"review", "--project", "sample", "--finding", f.ID}
-	gotReview := invoke(t, "reason\ntry\nCheck lockfile first\nyes\n", review...)
-	if strings.Contains(gotReview, "0 occurrences") || !strings.Contains(call(a, "experiments", nil), f.ID) {
-		t.Fatal(gotReview)
-	}
-	invoke(t, "stop\nyes\n", review...)
-	if call(a, "experiments", nil) != "[]" {
-		t.Fatal("withdrawal failed")
-	}
-
-	var patterns struct {
-		Patterns []struct {
-			ID string `json:"id"`
-		} `json:"patterns"`
-	}
-	if err := json.Unmarshal([]byte(call(a, "patterns", nil)), &patterns); err != nil {
+	b := connect("sample", false)
+	tools, err := b.ListTools(ctx, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	id := patterns.Patterns[0].ID
-	if got := call(a, "context", map[string]any{"pattern_id": id, "from": "2026-01-08"}); !strings.Contains(got, "lint") || strings.Contains(got, "setup") {
-		t.Fatal(got)
+	for _, tool := range tools.Tools {
+		if tool.Name == "annotate" || tool.Name == "annotations" || tool.Name == "trends" {
+			t.Fatalf("label tools exposed without opt-in: %s", tool.Name)
+		}
 	}
-	call(a, "save_finding", map[string]any{"pattern_id": id, "analyst": "one", "observation": "password=privateSample", "experiment": "Check lockfile"})
-	b := connect("sample")
-	got := call(b, "findings", nil)
-	if strings.Contains(got, "privateSample") || !strings.Contains(got, "Check lockfile") || call(b, "brief", nil) != "[]" || call(connect("other"), "findings", nil) != "[]" {
+	reject("save_note", map[string]any{"text": "no support", "evidence": []store.EventRef{}})
+	reject("save_note", map[string]any{"text": "duplicated", "evidence": []store.EventRef{ref, ref}})
+	note := map[string]any{"text": "Checked lockfile password=privateSample", "evidence": []store.EventRef{ref}}
+	if r, err := reader.CallTool(ctx, &mcp.CallToolParams{Name: "save_note", Arguments: note}); err != nil || !r.IsError {
+		t.Fatal("accepted evidence from another project", err, r)
+	}
+	var saved store.Note
+	result := call(b, "save_note", note)
+	if json.Unmarshal([]byte(result), &saved) != nil || saved.ID == "" || strings.Contains(result, "privateSample") || len(saved.Evidence) != 1 || saved.Evidence[0] != ref {
+		t.Fatal(result)
+	}
+	got := call(a, "notes", nil)
+	if strings.Contains(got, "privateSample") || !strings.Contains(got, "Checked lockfile") || call(reader, "notes", nil) != "[]" ||
+		strings.TrimSpace(invoke(t, "", "notes", "--project", "sample")) != got || strings.TrimSpace(invoke(t, "", "brief", "--project", "sample")) != "[]" {
 		t.Fatal(got)
 	}
 	invoke(t, "", "clear-annotations", "--project", "other")
@@ -199,15 +168,15 @@ func TestMCPHandoff(t *testing.T) {
 		t.Fatal("cross-project label loss")
 	}
 	invoke(t, "", "clear-annotations", "--project", "sample")
-	if got := call(a, "annotations", nil); strings.Contains(got, `"build"`) || !strings.Contains(got, `"u1"`) || call(a, "findings", nil) == "[]" {
+	if got := call(a, "annotations", nil); strings.Contains(got, `"build"`) || !strings.Contains(got, `"u1"`) || call(a, "notes", nil) == "[]" {
 		t.Fatal(got)
 	}
 	call(a, "annotate", batch)
 	invoke(t, "", "clear-reviews", "--project", "sample")
-	if !strings.Contains(call(b, "annotations", nil), `"tooling"`) {
+	if !strings.Contains(call(a, "annotations", nil), `"tooling"`) {
 		t.Fatal("clearing reviews removed labels")
 	}
-	if call(b, "findings", nil) != "[]" {
+	if call(b, "notes", nil) != "[]" {
 		t.Fatal("retained notes")
 	}
 }
