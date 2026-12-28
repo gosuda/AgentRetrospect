@@ -24,34 +24,7 @@ func invoke(t *testing.T, input string, args ...string) string {
 	return out.String()
 }
 
-func TestCareerSkillCoexistsWithLocalReviewSkill(t *testing.T) {
-	root := t.TempDir()
-	invoke(t, "", "skill", "--install", root)
-	review := filepath.Join(root, "agent-retrospect", "SKILL.md")
-	if err := os.WriteFile(review, []byte("local edits"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	args := []string{"skill", "career", "--install", root}
-	invoke(t, "", args...)
-	path := filepath.Join(root, "agent-retrospect-career", "SKILL.md")
-	got, err := os.ReadFile(path)
-	if err != nil || string(got) != invoke(t, "", "skill", "career") || string(got) == invoke(t, "", "skill") {
-		t.Fatalf("wrong playbook installed: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("private edits"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("expected overwrite refusal, got %v", err)
-	}
-	for file, want := range map[string]string{review: "local edits", path: "private edits"} {
-		if data, err := os.ReadFile(file); err != nil || string(data) != want {
-			t.Fatalf("local changes lost in %s: %v", file, err)
-		}
-	}
-}
-
-func TestNativeReplayAndCrossAgentReview(t *testing.T) {
+func TestNativeReplayAndCrossAgentReport(t *testing.T) {
 	t.Setenv("RETROSPECT_HOME", t.TempDir())
 	dir := t.TempDir()
 	const agyID = "3571a0bf-379c-48ad-8e80-05439f717ded"
@@ -84,39 +57,19 @@ func TestNativeReplayAndCrossAgentReview(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &report); err != nil {
 		t.Fatal(err)
 	}
-	if len(report.Patterns) != 1 || report.Patterns[0].Current.Count != 2 || report.Patterns[0].Comparison.Count != 2 || report.Comparison.Usage.UnknownTurns != 1 || report.Comparison.Usage.Measured != nil {
+	if report.Current.Requests != 2 || report.Comparison.Requests != 2 || report.Current.Sessions != 2 || report.Comparison.Sessions != 2 || report.Comparison.Usage.UnknownTurns != 1 || report.Comparison.Usage.Measured != nil {
 		t.Fatal(text)
 	}
-	p := report.Patterns[0]
-	if p.Kind != "correction" || len(p.Evidence) != 4 {
-		t.Fatal(text)
+	var hits results
+	found := invoke(t, "", "explore", "--project", "demo", "--role", "user", "--text", "pnpm")
+	if err := json.Unmarshal([]byte(found), &hits); err != nil || len(hits.Items) != 4 {
+		t.Fatal(found)
 	}
-	for _, ev := range p.Evidence {
+	for _, ev := range hits.Items {
 		turn := invoke(t, "", "show", "--project", "demo", "--source", ev.Source, "--session", ev.Session, "--turn", ev.Turn)
 		if strings.Contains(turn, "private") || strings.Contains(turn, "hunter42") || !strings.Contains(turn, "pnpm") {
 			t.Fatal(turn)
 		}
-	}
-	inv := []string{"review", "--project", "demo", "--pattern", p.ID}
-	invoke(t, "unnecessary retries\ntry\nUse the lockfile before selecting a tool\nno\n", inv...)
-	if brief := invoke(t, "", "brief", "--project", "demo"); strings.TrimSpace(brief) != "[]" {
-		t.Fatal(brief)
-	}
-	invoke(t, "private feedback\ntry\nUse the lockfile before selecting a tool\nyes\n", inv...)
-	brief := invoke(t, "", "brief", "--project", "demo")
-	if strings.Contains(brief, "private feedback") || !strings.Contains(brief, "lockfile") {
-		t.Fatal(brief)
-	}
-	if output := invoke(t, "", "review", "--project", "demo"); !strings.Contains(output, "No new prompts") {
-		t.Fatal(output)
-	}
-	invoke(t, "stop\nyes\n", inv...)
-	if got := invoke(t, "", "brief", "--project", "demo"); strings.TrimSpace(got) != "[]" {
-		t.Fatal("withdrawal did not revoke handoff", got)
-	}
-	invoke(t, "", "clear-reviews", "--project", "demo")
-	if history := invoke(t, "", "history", "--project", "demo"); strings.TrimSpace(history) != "[]" {
-		t.Fatal(history)
 	}
 }
 

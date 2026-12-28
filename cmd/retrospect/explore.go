@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -31,8 +32,9 @@ type browse struct {
 }
 type searchQuery struct {
 	browse
-	Text string `json:"text"`
-	Role string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
+	Text    string `json:"text,omitempty"`
+	Role    string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
+	Context bool   `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
 }
 type turnsQuery struct {
 	browse
@@ -204,26 +206,41 @@ type exchange struct {
 	Next     *action.Event `json:"next_request,omitempty"`
 }
 
-func loadContext(db store.Store, opts action.ReportOptions, pattern, text string, limit int) (any, error) {
-	if (pattern == "") == (strings.TrimSpace(text) == "") || limit < 1 || limit > 50 {
-		return nil, errors.New("supply either text or a pattern ID and a limit of 1-50")
-	}
-	if pattern != "" {
-		events, err := db.Events(opts.Project)
-		if err != nil {
-			return nil, err
+// After reply-only turns, link the next request to all still-visible matches
+// in that session. Only the bounded result buffer needs updating.
+func linkNextRequest(recent []*exchange, request *action.Event) {
+	for _, x := range recent {
+		event := x.Request
+		if event == nil {
+			event = x.Reply
 		}
-		return action.Context(events, opts, pattern, limit)
+		if x.Next == nil && event.Source == request.Source && event.Session == request.Session {
+			x.Next = request
+		}
 	}
-	if !opts.Until.IsZero() && !opts.From.Before(opts.Until) {
-		return nil, errors.New("use increasing dates")
+}
+
+func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
+	if strings.TrimSpace(q.Text) == "" || q.Offset != 0 {
+		return nil, errors.New("context requires text and does not support offset")
 	}
-	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(text))
+	if q.Limit == 0 {
+		q.Limit = 6
+	}
+	limit, err := q.size()
+	if err != nil {
+		return nil, err
+	}
+	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
+		return nil, errors.New("use role user or assistant")
+	}
+	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
 	if err != nil {
 		return nil, errors.New("invalid search text")
 	}
 	// Keep only the current turn per session and the most recent matches.
 	type cursor struct {
+		turn         string
 		current      *exchange
 		matched      bool
 		replyMatched bool
@@ -231,34 +248,36 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 	sessions := make(map[[2]string]*cursor)
 	recent := make([]*exchange, 0, limit)
 	count := 0
-	err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
-		if e.Type == action.UsageOnly {
+	err = q.walk(db, project, func(e action.Event) error {
+		if e.Type == action.UsageOnly || q.Session != "" && e.Session != q.Session {
 			return nil
 		}
 		key := [2]string{e.Source, e.Session}
 		c := sessions[key]
 		if c == nil {
-			c = &cursor{current: &exchange{}}
+			c = &cursor{turn: e.Turn, current: &exchange{}}
 			sessions[key] = c
+		} else if e.Type == action.User || c.turn != e.Turn {
+			if e.Type == action.User {
+				c.current.Next = &e
+				if c.current.Request == nil {
+					linkNextRequest(recent, &e)
+				}
+			}
+			*c = cursor{turn: e.Turn, current: &exchange{Previous: c.current.Reply}}
 		}
-		loc := match.FindStringIndex(e.Content)
+		var loc []int
+		if q.Role == "" || e.Type == q.Role+"_message" {
+			loc = match.FindStringIndex(e.Content)
+		}
 		if loc != nil {
 			e = previewAt(e, loc[0])
 		} else {
 			e = action.Preview(e)
 		}
 		if e.Type == action.User {
-			c.current.Next = &e
-			c.current = &exchange{Previous: c.current.Reply, Request: &e}
-			c.matched, c.replyMatched = false, false
+			c.current.Request = &e
 		} else {
-			if c.current.Request != nil && c.current.Request.Turn != e.Turn {
-				return nil
-			}
-			if c.current.Request == nil && c.current.Reply != nil && c.current.Reply.Turn != e.Turn {
-				c.current = &exchange{Previous: c.current.Reply}
-				c.matched, c.replyMatched = false, false
-			}
 			if c.replyMatched && c.current.Match == nil {
 				c.current.Match = c.current.Reply
 			}
@@ -276,7 +295,7 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, store.ErrNoEvents) {
+	if err != nil {
 		return nil, err
 	}
 	if count > limit {
@@ -290,13 +309,15 @@ func loadContext(db store.Store, opts action.ReportOptions, pattern, text string
 }
 
 func explore(s *mcp.Server, db store.Store, project string) {
-	register(s, "overview", "Count visible messages, sessions and usage records by source for the selected period.", func(q scope) (any, error) {
+	register(s, "overview", "Count messages, sessions and usage records by source. Token totals use record timestamps; null means no records of that kind.", func(q scope) (any, error) {
 		type counts struct {
 			TimeOrigins map[string]int `json:"time_origins"`
 			Sessions    int            `json:"sessions"`
 			Requests    int            `json:"requests"`
 			Replies     int            `json:"replies"`
 			Usage       int            `json:"usage_records"`
+			Measured    *int64         `json:"measured_tokens"`
+			Estimated   *int64         `json:"estimated_tokens"`
 		}
 		out := map[string]*counts{}
 		seen := map[[2]string]bool{}
@@ -318,8 +339,19 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			if e.Type == action.Assistant {
 				c.Replies++
 			}
-			if e.Usage != nil {
+			if u := e.Usage; u != nil {
 				c.Usage++
+				total := &c.Measured
+				if u.Kind == "estimated" {
+					total = &c.Estimated
+				}
+				if *total == nil {
+					*total = new(int64)
+				}
+				if u.Tokens > math.MaxInt64-**total {
+					return errors.New("token total out of range")
+				}
+				**total += u.Tokens
 			}
 			return nil
 		})
@@ -359,17 +391,14 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		})
 		return out, err
 	})
-	register(s, "search", "Search visible messages by case-insensitive literal text. Returns excerpts around each message's first match.", func(q searchQuery) (any, error) {
-		if strings.TrimSpace(q.Text) == "" {
-			return nil, errors.New("supply text")
+	register(s, "search", "Search case-insensitive literal text or browse a source and session_id. Set context=true with text for recent exchanges (no offset). Role filters matches, not surrounding messages.", func(q searchQuery) (any, error) {
+		if q.Context {
+			return q.exchanges(db, project)
+		}
+		if strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
+			return nil, errors.New("supply text or source and session_id")
 		}
 		return q.messages(db, project, nil)
-	})
-	register(s, "read_session", "Read chronological message excerpts. Requires source and session_id.", func(q browse) (any, error) {
-		if q.Source == "" || q.Session == "" {
-			return nil, errors.New("supply source and session_id")
-		}
-		return (searchQuery{browse: q}).messages(db, project, nil)
 	})
 	register(s, "read_turns", "Read sanitized messages for 1-50 turn_ids in a source and session_id. Join consecutive chunks with the same event_id across pages.", func(q turnsQuery) (any, error) {
 		if q.Source == "" || q.Session == "" || len(q.Turns) < 1 || len(q.Turns) > 50 {

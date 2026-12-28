@@ -2,60 +2,59 @@ package store
 
 import (
 	"encoding/json"
-	"errors"
-	"time"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/gosuda/AgentRetrospect/action"
 )
 
-func (s Store) History(project string) ([]action.Decision, error) {
-	list := []action.Decision{}
+// History exports decisions from earlier releases without interpreting their rationale.
+func (s Store) History(project string) ([]json.RawMessage, error) {
+	list := []json.RawMessage{}
 	err := s.view(func(db *pebble.DB) error {
 		return scan(db, []string{"review", project}, func(_, v []byte) error {
-			var d action.Decision
-			if err := json.Unmarshal(v, &d); err != nil {
-				return errors.New("invalid review history")
-			}
-			list = append(list, d)
+			list = append(list, append(json.RawMessage(nil), v...))
 			return nil
 		})
 	})
 	return list, err
 }
 
-// A second reviewer may change a plan while the first waits for user input.
-func (s Store) SaveDecision(project string, previous time.Time, d action.Decision) error {
-	if !action.ValidID(project) || !action.ValidID(d.Pattern) || !d.At.After(previous) {
-		return errors.New("invalid project, pattern or decision time")
-	}
-	d.Reason = action.Redact(d.Reason)
-	d.Plan = action.Redact(d.Plan)
-	return s.update(func(b *pebble.Batch) error {
-		it, err := b.NewIter(bounds("review", project))
+type Plan struct {
+	Pattern string `json:"pattern_id"`
+	Action  string `json:"action"`
+	Plan    string `json:"plan"`
+}
+
+// Brief reads only the latest decision per ID, never exposing private rationale.
+func (s Store) Brief(project string) ([]Plan, error) {
+	plans := []Plan{}
+	err := s.view(func(db *pebble.DB) error {
+		it, err := db.NewIter(bounds("review", project))
 		if err != nil {
 			return err
 		}
 		defer it.Close()
-		var last action.Decision
-		if it.Last() {
+		seen := map[string]bool{}
+		for ok := it.Last(); ok; ok = it.Prev() {
 			v, err := it.ValueAndErr()
 			if err != nil {
 				return err
 			}
-			if json.Unmarshal(v, &last) != nil {
-				return errors.New("invalid review history")
+			var p Plan
+			if err := json.Unmarshal(v, &p); err != nil {
+				return err
+			}
+			if seen[p.Pattern] {
+				continue
+			}
+			seen[p.Pattern] = true
+			switch p.Action {
+			case "try", "revise", "keep":
+				plans = append(plans, p)
 			}
 		}
-		if err := it.Error(); err != nil {
-			return err
-		}
-		if !last.At.Equal(previous) {
-			return errors.New("review changed during conversation; reopen review")
-		}
-		stamp := d.At.UTC().Format("2006-01-02T15:04:05.000000000Z")
-		return put(b, key("review", project, stamp), d)
+		return it.Error()
 	})
+	return plans, err
 }
 
 func (s Store) ClearReviews(project string) error {
