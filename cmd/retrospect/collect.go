@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gosuda/AgentRetrospect/action"
@@ -22,20 +25,28 @@ type collector struct {
 }
 
 func (c collector) read(r io.Reader) error {
+	_, err := c.ingest(r, nil)
+	return err
+}
+
+func (c collector) ingest(r io.Reader, snapshot *io.LimitedReader) (store.Counts, error) {
 	var events []action.Event
 	err := adapter.Decode(c.source, c.format, r, func(e action.Event) error {
 		events = append(events, e)
 		return nil
 	})
 	if err != nil {
-		return err
+		return store.Counts{}, err
+	}
+	if snapshot != nil && snapshot.N != 0 {
+		return store.Counts{}, io.ErrUnexpectedEOF
 	}
 	counts, err := c.db.Import(c.source, c.project, events)
 	if err != nil {
-		return err
+		return store.Counts{}, err
 	}
 	_, err = fmt.Fprintf(c.out, "added=%d duplicate=%d skipped=%d\n", counts.Added, counts.Duplicate, counts.Skipped)
-	return err
+	return counts, err
 }
 
 func (c collector) file(path string) error {
@@ -50,8 +61,70 @@ func (c collector) file(path string) error {
 // Watch complete snapshots, not agent internals. Retry a partially appended
 // file next poll, and don't pin an offset across rotations or truncations.
 type stamp struct {
-	size     int64
-	modified time.Time
+	size      int64
+	modified  time.Time
+	digest    [32]byte
+	resumable bool
+}
+
+// A running watcher can resume stateless v1 streams. Verify the entire
+// committed prefix before skipping it, even after rotation or in-place edits.
+// Native parsers need their session state, so replay those snapshots.
+func (c collector) snapshot(path string, old stamp, next *stamp) error {
+	if c.format != "jsonl" {
+		switch c.source {
+		case "agy", "omp", "codex", "opencode":
+			return c.file(path)
+		}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if old.resumable && next.size > old.size {
+		if _, err := io.CopyN(h, f, old.size); err != nil {
+			return err
+		}
+		if [32]byte(h.Sum(nil)) != old.digest {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			h.Reset()
+		}
+	}
+	start, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	input := &io.LimitedReader{R: f, N: next.size - start}
+	buffer := bufio.NewReader(io.TeeReader(input, h))
+	if start > 0 {
+		for {
+			b, err := buffer.Peek(1)
+			if err == io.EOF && input.N == 0 {
+				next.digest = [32]byte(h.Sum(nil))
+				next.resumable = true
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !strings.ContainsRune(" \n\t\r", rune(b[0])) {
+				break
+			}
+			_, _ = buffer.Discard(1)
+		}
+	}
+	counts, err := c.ingest(buffer, input)
+	if err != nil {
+		return err
+	}
+
+	next.digest = [32]byte(h.Sum(nil))
+	next.resumable = counts.Skipped == 0
+	return nil
 }
 
 func (c collector) scan(patterns []string, seen map[string]stamp, diagnostics io.Writer) error {
@@ -68,11 +141,11 @@ func (c collector) scan(patterns []string, seen map[string]stamp, diagnostics io
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			s := stamp{info.Size(), info.ModTime()}
-			if old, ok := seen[path]; ok && old == s {
+			s := stamp{size: info.Size(), modified: info.ModTime()}
+			if old, ok := seen[path]; ok && old.size == s.size && old.modified == s.modified {
 				continue
 			}
-			if err := c.file(path); err != nil {
+			if err := c.snapshot(path, seen[path], &s); err != nil {
 				if errors.Is(err, store.ErrDisabled) {
 					return err
 				}
