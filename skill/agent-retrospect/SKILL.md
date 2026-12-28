@@ -9,6 +9,8 @@ Answer the developer's question from the conversations they chose to share. An e
 
 ## Find the context that changes the answer
 
+Choose evidence that can resolve the question. A small experiment may settle a technical uncertainty; a contract may settle a compatibility requirement. When a conversation matters, MCP `context` with `text` or `retrospect context --project PROJECT --text TERM` retrieves surrounding exchanges. Leave the developer with the trade-off that needs their judgment, not a research checklist.
+
 Explore one authorized project at a time. With MCP, `overview`, `sample` and `list_sessions` give different views of the available history. `search` finds literal wording; `read_session` gives surrounding excerpts and `read_turns` returns complete messages in chunks. Follow `next_offset` and join consecutive chunks of the same event when the exact wording matters.
 
 With the CLI, `retrospect explore --project PROJECT` browses the timeline. Narrow it with `--text`, `--role user`, `--source`, `--session`, `--from` or `--until`. Read a complete exchange with `retrospect show --project PROJECT --source SOURCE --session SESSION --turn TURN`.

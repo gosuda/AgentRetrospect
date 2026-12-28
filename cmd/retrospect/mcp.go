@@ -36,7 +36,8 @@ func (p period) options(project string) (action.ReportOptions, error) {
 
 type contextQuery struct {
 	period
-	Pattern string `json:"pattern_id"`
+	Pattern string `json:"pattern_id,omitempty"`
+	Text    string `json:"text,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 }
 type findingInput struct {
@@ -88,19 +89,15 @@ func server(db store.Store, project string) *mcp.Server {
 		}
 		return r, nil
 	})
-	register(s, "context", "Read preceding replies, requests and outcomes for a pattern. Limit 1-50, default 6.", func(q contextQuery) (any, error) {
+	register(s, "context", "Recover prior work before asking the developer to repeat context. Supply literal text for recent exchanges including the next request, or pattern_id for report examples. Limit 1-50, default 6.", func(q contextQuery) (any, error) {
 		opts, err := q.options(project)
-		if err != nil {
-			return nil, err
-		}
-		events, err := db.Events(project)
 		if err != nil {
 			return nil, err
 		}
 		if q.Limit == 0 {
 			q.Limit = 6
 		}
-		return action.Context(events, opts, q.Pattern, q.Limit)
+		return loadContext(db, opts, q.Pattern, q.Text, q.Limit)
 	})
 	register(s, "experiments", "Active approved plans and decision times for follow-up evaluation.", func(struct{}) (any, error) {
 		h, err := db.History(project)

@@ -196,6 +196,99 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 	return out, err
 }
 
+type exchange struct {
+	Previous *action.Event `json:"previous_reply,omitempty"`
+	Request  *action.Event `json:"request,omitempty"`
+	Match    *action.Event `json:"earlier_matching_reply,omitempty"`
+	Reply    *action.Event `json:"last_reply,omitempty"`
+	Next     *action.Event `json:"next_request,omitempty"`
+}
+
+func loadContext(db store.Store, opts action.ReportOptions, pattern, text string, limit int) (any, error) {
+	if (pattern == "") == (strings.TrimSpace(text) == "") || limit < 1 || limit > 50 {
+		return nil, errors.New("supply either text or a pattern ID and a limit of 1-50")
+	}
+	if pattern != "" {
+		events, err := db.Events(opts.Project)
+		if err != nil {
+			return nil, err
+		}
+		return action.Context(events, opts, pattern, limit)
+	}
+	if !opts.Until.IsZero() && !opts.From.Before(opts.Until) {
+		return nil, errors.New("use increasing dates")
+	}
+	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(text))
+	if err != nil {
+		return nil, errors.New("invalid search text")
+	}
+	// Keep only the current turn per session and the most recent matches.
+	type cursor struct {
+		current      *exchange
+		matched      bool
+		replyMatched bool
+	}
+	sessions := make(map[[2]string]*cursor)
+	recent := make([]*exchange, 0, limit)
+	count := 0
+	err = db.ScanEvents(opts.Project, opts.From, opts.Until, func(e action.Event) error {
+		if e.Type == action.UsageOnly {
+			return nil
+		}
+		key := [2]string{e.Source, e.Session}
+		c := sessions[key]
+		if c == nil {
+			c = &cursor{current: &exchange{}}
+			sessions[key] = c
+		}
+		loc := match.FindStringIndex(e.Content)
+		if loc != nil {
+			e = previewAt(e, loc[0])
+		} else {
+			e = action.Preview(e)
+		}
+		if e.Type == action.User {
+			c.current.Next = &e
+			c.current = &exchange{Previous: c.current.Reply, Request: &e}
+			c.matched, c.replyMatched = false, false
+		} else {
+			if c.current.Request != nil && c.current.Request.Turn != e.Turn {
+				return nil
+			}
+			if c.current.Request == nil && c.current.Reply != nil && c.current.Reply.Turn != e.Turn {
+				c.current = &exchange{Previous: c.current.Reply}
+				c.matched, c.replyMatched = false, false
+			}
+			if c.replyMatched && c.current.Match == nil {
+				c.current.Match = c.current.Reply
+			}
+			c.replyMatched = loc != nil
+			c.current.Reply = &e
+		}
+		if loc != nil && !c.matched {
+			c.matched = true
+			if len(recent) < limit {
+				recent = append(recent, c.current)
+			} else {
+				recent[count%limit] = c.current
+			}
+			count++
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, store.ErrNoEvents) {
+		return nil, err
+	}
+	if count > limit {
+		split := count % limit
+		slices.Reverse(recent[:split])
+		slices.Reverse(recent[split:])
+	} else {
+		slices.Reverse(recent)
+	}
+	return map[string]any{"matched_turns": count, "examples": recent}, nil
+}
+
 func explore(s *mcp.Server, db store.Store, project string) {
 	register(s, "overview", "Count visible messages, sessions and usage records by source for the selected period.", func(q scope) (any, error) {
 		type counts struct {

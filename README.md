@@ -31,6 +31,7 @@ go install ./cmd/retrospect
 retrospect enable demo
 retrospect import --source demo examples/demo.jsonl
 retrospect explore --project sample --text pnpm --role user
+retrospect context --project sample --text lockfile
 retrospect show --project sample --source demo --session setup --turn t1
 ```
 
@@ -85,7 +86,7 @@ The first case suggests work the agent could take over. The second is a reason t
 | --- | --- |
 | What's available, and what's missing? | `overview`, `list_sessions`, `sample` |
 | Where did we discuss this? | `search` with `text` and optional `role` |
-| What happened before and after? | `read_session` for excerpts, `read_turns` for full messages |
+| What happened before and after? | `context` with `text` for surrounding exchanges, `read_session` for excerpts, `read_turns` for full messages |
 | Did similar wording recur? | `patterns`, `context` |
 | How did a theme change? | `annotations`, `trends`; `annotate` to label selected requests |
 | What did we learn? | `findings`, `save_finding` |
@@ -142,6 +143,10 @@ retrospect trends --project sample --interval week --label topic=tooling
 - Both queries accept source and date filters. `annotations` pages through references with `--offset` and `--limit`. `trends` groups by UTC `day`, ISO `week`, `month` (default), `quarter`, `year` or `all`, then source. Each group shows `requests`, `classified` (any labels), `matched` and per-label `counts` among matches. With no label filters, all requests match. Counts can overlap. Missing periods mean no observations, and partial labeling is not evidence of low interest.
 
 ### Investigate repeated requests
+
+For a single decision, `context --text TERM` searches requests and replies directly, without a report. It returns the number of matching turns and the latest six examples by default, newest first. Each includes the preceding reply, request, last reply and next request when available within the session and date window. A follow-up is not necessarily a correction. Use a distinctive literal term, such as a function name. The CLI does not infer intent or monitor your editor.
+
+For recurring language, reports provide counts and evidence rather than generating rules. The former `suggestion` field has been removed from pattern JSON.
 
 ```sh
 retrospect report --project sample --format json --min 1

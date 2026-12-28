@@ -74,7 +74,20 @@ func TestMCPHandoff(t *testing.T) {
 	long := strings.Repeat("한", 900)
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"e","timestamp":"2026-02-01T00:00:00Z","type":"user_message","content":"`+long+`"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
 	reader := connect("long")
+	packet := call(reader, "context", map[string]any{"text": "API.V2"})
+	if !strings.Contains(packet, "api.v2 적용") || !strings.Contains(packet, "Keep the public API") || !strings.Contains(packet, `"matched_turns":1`) {
+		t.Fatal(packet)
+	}
+	window := invoke(t, "", "context", "--project", "long", "--text", "한", "--until", "2026-02-02")
+	if !strings.Contains(window, `"matched_turns":1`) || strings.Contains(window, "follow") {
+		t.Fatal(window)
+	}
+	latest := invoke(t, "", "context", "--project", "sample", "--text", "pnpm", "--limit", "1")
+	if !strings.Contains(latest, `"matched_turns":2`) || !strings.Contains(latest, "lint") || strings.Contains(latest, "setup") {
+		t.Fatal(latest)
+	}
 	// A match beyond the opening preview must remain readable in both clients.
 	filtered := invoke(t, "", "explore", "--project", "long", "--role", "assistant", "--text", "API.V2")
 	if !strings.Contains(filtered, "api.v2 적용") || filtered != call(reader, "search", map[string]any{"text": "API.V2", "role": "assistant"})+"\n" {

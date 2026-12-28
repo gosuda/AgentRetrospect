@@ -1,7 +1,6 @@
 package action
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
@@ -12,31 +11,6 @@ const (
 	correction  = "correction"
 	retry       = "retry"
 )
-
-func suggestion(p prompt, sample string) string {
-	if p.kind == retry {
-		return fmt.Sprintf("For attempts like %q, agree on a reproducible pass condition. If it fails again, compare the failures before another attempt.", sample)
-	}
-	switch p.text {
-	case "커밋 푸시":
-		return "Agree on a handoff checklist: verify the requested changes and confirm the target branch and authorization before pushing. Past requests are not standing permission."
-	case "그렇게 해", "진행", "작업해":
-		return "Check the previous reply. Was the developer choosing between options, authorizing a risky change, or simply repeating an existing instruction?"
-	case "run tests first", "always run tests first":
-		return "Proposed rule for review: run the project tests before starting changes and record any pre-existing failures."
-	case "run tests before finishing", "always run tests before finishing":
-		return "Proposed rule for review: before handing off a change, report the test command and result, or explain why tests could not run."
-	case "run tests", "always run tests":
-		return "Consider adding the project test command and the expected passing result to the change checklist."
-	}
-	if p.kind == correction {
-		if m := instead.FindStringSubmatch(p.text); m != nil {
-			return fmt.Sprintf("Proposed rule for review: use %s instead of %s. Check the project configuration first and ask if it conflicts.", m[1], m[2])
-		}
-		return fmt.Sprintf("Review the correction %q. If it applies generally, add a preferred example and a check that would catch the previous behavior.", sample)
-	}
-	return fmt.Sprintf("Consider a project checklist item for the request %q. Specify when it applies and what result would satisfy it.", sample)
-}
 
 type prompt struct{ kind, text string }
 type windows uint8

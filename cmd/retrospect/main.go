@@ -46,7 +46,7 @@ const help = `retrospect: explore local conversation history with your agent
   report --project ID [--from DATE --until DATE] [--min 2] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
   review --project ID [--from DATE --until DATE] [--min 2] [--pattern ID | --finding ID] [--coach PROGRAM]
-  context --project ID --pattern ID [--limit 6] [--from DATE --until DATE]
+  context --project ID (--text TEXT | --pattern ID) [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
   history --project ID                list saved review decisions as JSON
@@ -162,7 +162,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&source, "source", "", "source name")
 		flags.StringVar(&session, "session", "", "session ID")
 	}
-	var finding string
+	var finding, text string
 	var limit int
 	if command == "report" || command == "review" || command == "context" {
 		date("from", &opts.From)
@@ -174,7 +174,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		case "context":
 			opts.Min = 1
 			flags.IntVar(&limit, "limit", 6, "maximum contextual examples (1-50)")
-			flags.StringVar(&pattern, "pattern", "", "report pattern ID (required)")
+			flags.StringVar(&pattern, "pattern", "", "report pattern ID")
+			flags.StringVar(&text, "text", "", "literal text in a request or reply")
 		case "report":
 			date("compare-from", &opts.CompareFrom)
 			date("compare-until", &opts.CompareUntil)
@@ -235,6 +236,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	if opts.Min < 1 || (!opts.Until.IsZero() && !opts.From.Before(opts.Until)) || opts.CompareFrom.IsZero() != opts.CompareUntil.IsZero() || (!opts.CompareFrom.IsZero() && !opts.CompareFrom.Before(opts.CompareUntil)) {
 		return errors.New("use positive --min and increasing date ranges; supply both comparison dates")
 	}
+	if command == "context" {
+		packet, err := loadContext(db, opts, pattern, text, limit)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(packet)
+	}
 	if command == "report" {
 		report, err := action.AnalyzeStream(func(visit func(action.Event) error) error {
 			return db.ScanEvents(opts.Project, time.Time{}, time.Time{}, visit)
@@ -287,13 +295,6 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	}
 	if err != nil && !(command == "review" && pattern != "" && errors.Is(err, store.ErrNoEvents)) {
 		return err
-	}
-	if command == "context" {
-		packet, err := action.Context(events, opts, pattern, limit)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(packet)
 	}
 	if command == "review" {
 		history, err := db.History(opts.Project)

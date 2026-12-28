@@ -102,7 +102,7 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	var result Report
 	var err error
 	if opts.Finding != "" {
-		result.Patterns = []Pattern{{ID: opts.Pattern, Kind: "finding", Suggestion: opts.Finding}}
+		result.Patterns = []Pattern{{ID: opts.Pattern, Kind: "finding"}}
 	} else {
 		result, err = Analyze(events, opts.ReportOptions)
 	}
@@ -149,7 +149,7 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 			}
 		}
 		candidates++
-		if err := d.discuss(ctx, &current, last, examples, p.Suggestion); err != nil {
+		if err := d.discuss(ctx, &current, last, examples, opts.Finding); err != nil {
 			return err
 		}
 		if current.Action == "" {
@@ -215,7 +215,7 @@ func Review(ctx context.Context, events []Event, history []Decision, opts Review
 	return nil
 }
 
-func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision, examples []string, suggestion string) error {
+func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision, examples []string, finding string) error {
 	out := d.out
 	trial := last.Plan != ""
 	if current.Prompts == 0 && trial {
@@ -231,7 +231,7 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 		return err
 	}
 	if current.Kind == "finding" {
-		fmt.Fprintf(out, "Agent finding (manual evaluation, no automatic occurrence count): %s\n", plain(suggestion))
+		fmt.Fprintf(out, "Agent finding (manual evaluation, no automatic occurrence count): %s\n", plain(finding))
 		if trial {
 			fmt.Fprintf(out, "Experiment: %s\nWhy: %s\nNew project prompts: %d\n", plain(last.Plan), plain(last.Reason), current.Prompts)
 		}
@@ -282,9 +282,6 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 	if trial {
 		current.Action, err = d.choose("Decision", "keep", "revise", "stop", "skip")
 	} else {
-		if current.Kind != "finding" {
-			fmt.Fprintf(out, "Candidate: %s\n", plain(suggestion))
-		}
 		current.Action, err = d.choose("Try a change, mark normal, or defer?", "try", "normal", "skip")
 	}
 	if err != nil {
@@ -297,7 +294,6 @@ func (d *dialogue) discuss(ctx context.Context, current *Decision, last Decision
 	case "keep":
 		current.Plan = last.Plan
 	case "try", "revise":
-		fmt.Fprintln(out, "Choose a small change: state the rule up front, automate a check, or ask for clarification. Compare the next prompt window and side effects.")
 		for current.Plan == "" {
 			current.Plan, err = d.ask("What exactly will you try? Include a success criterion")
 			if err != nil {

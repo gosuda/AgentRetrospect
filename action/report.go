@@ -139,7 +139,6 @@ type Pattern struct {
 	Kind       string     `json:"kind"`
 	Current    Frequency  `json:"current"`
 	Comparison *Frequency `json:"comparison,omitempty"`
-	Suggestion string     `json:"suggestion"`
 	Evidence   []Evidence `json:"evidence"`
 }
 
@@ -207,7 +206,6 @@ func (r *Report) addPattern(g *group) {
 		}
 		p.Evidence = append(p.Evidence, Evidence{Window: label, Source: e.Source, Session: e.Session, Turn: e.Turn, ID: e.ID, Time: e.Time.UTC(), Excerpt: excerpt(e.Content)})
 	}
-	p.Suggestion = suggestion(g.prompt, p.Evidence[0].Excerpt)
 	r.Patterns = append(r.Patterns, p)
 }
 

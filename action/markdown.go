@@ -119,7 +119,7 @@ func (r *Report) markdown(out io.Writer) error {
 		if p.Comparison != nil {
 			writeFrequency(w, "Comparison", *p.Comparison)
 		}
-		fmt.Fprintf(w, "\n**Suggestion:** %s\n\nEvidence:", md(p.Suggestion))
+		fmt.Fprint(w, "\nEvidence:")
 		for j, e := range p.Evidence {
 			fmt.Fprintf(w, " [%d.%d %s](#%s)", i+1, j+1, e.Window, e.Anchor)
 		}
