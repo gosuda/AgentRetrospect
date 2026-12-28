@@ -4,9 +4,9 @@
 
 A coding agent can list the options and still leave you with most of the work: ruling out approaches you’ve already tried, spotting a missing constraint, and figuring out which trade-offs still matter.
 
-The repository shows what you shipped. The reasons you rejected an alternative, the exception you made for one client, or the correction that changed the design often live only in conversations with your agents.
+The repository shows what you shipped. The reasons you rejected an alternative or changed a design often live only in conversations with your agents.
 
-AgentRetrospect is a local CLI and MCP server that retrieves those exchanges across tools, down to the exact turn. Your agent can then check a proposal against the evidence and show you which assumptions hold, which are uncertain, and what’s left for you to decide.
+AgentRetrospect is a local CLI and MCP server that retrieves those exchanges across tools, down to the exact turn. Your agent can then check a proposal against the evidence and show you what’s left to decide.
 
 Supports **Claude Code, Codex, Cursor, OpenCode, Antigravity CLI and Oh My Pi**. Retrieval runs locally without a separate model or API key.
 
@@ -54,12 +54,6 @@ Run `retrospect mcp --project app` as a local stdio server. Configure the same e
 }
 ```
 
-Ask your agent:
-
-> Can we remove the v1 fallback without breaking external clients? Check the code and tests against the original compatibility requirements. Cite the relevant exchanges and flag any client upgrades we haven’t confirmed.
-
-AgentRetrospect supplies the exchanges. Your agent uses its own tools to check the code and tests.
-
 The default server exposes seven tools:
 
 | Tool | Use |
@@ -81,6 +75,12 @@ For optional [retrospective](skill/agent-retrospect/SKILL.md) or [career](skill/
 Use `search` with `{"text":"lockfile","context":true}` or run `retrospect context --project sample --text lockfile`. The result counts matching turns and returns the latest six examples by default, newest first. Each includes the previous reply, request, last reply and next request when available within the session and date window. Use `limit` (1–50), not `offset`. A `role` filter applies to matches, not their neighbors.
 
 For chronological excerpts, omit `context`. Supply `text` to search or just `source` and `session_id` to browse a session.
+
+For example, your agent can use the surrounding turns to:
+
+- **Resume an experiment** by finding the last reported result and the next step discussed in another tool.
+- **Distinguish a pivot from a loop** by checking whether a repeated request followed new evidence or a missed constraint.
+- **Revisit a decision** by comparing the original constraint with the current code and tests instead of adding a permanent rule.
 
 ### Save an observation
 
