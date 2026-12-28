@@ -16,6 +16,7 @@ import (
 	"github.com/gosuda/AgentRetrospect/action"
 	"github.com/gosuda/AgentRetrospect/skill"
 	"github.com/gosuda/AgentRetrospect/store"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const help = `retrospect: local, cross-agent workflow reviews
@@ -23,6 +24,8 @@ const help = `retrospect: local, cross-agent workflow reviews
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   status                              show settings and session IDs as JSON
+  mcp --project ID                    serve project tools on stdio
+  findings --project ID               read unapproved agent observations
   skill [--install DIR]               print or install the portable agent skill
   import --source NAME [--project ID] [--format jsonl] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
@@ -100,7 +103,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "report", "review", "context", "history", "brief", "show", "clear-reviews", "delete":
+	case "mcp", "findings", "report", "review", "context", "history", "brief", "show", "clear-reviews", "delete":
 		return projectCommand(ctx, db, command, args, in, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
@@ -151,6 +154,14 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		return errors.New("supply --project ID and flags only")
 	}
 	switch command {
+	case "mcp":
+		return server(db, opts.Project).Run(ctx, &mcp.StdioTransport{})
+	case "findings":
+		items, err := db.Findings(opts.Project)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(items)
 	case "delete":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")

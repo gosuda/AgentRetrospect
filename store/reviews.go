@@ -60,6 +60,10 @@ func (s Store) SaveDecision(project string, previous time.Time, d action.Decisio
 
 func (s Store) ClearReviews(project string) error {
 	return s.update(func(b *pebble.Batch) error {
+		findings := bounds("finding", project)
+		if err := b.DeleteRange(findings.LowerBound, findings.UpperBound, nil); err != nil {
+			return err
+		}
 		span := bounds("review", project)
 		return b.DeleteRange(span.LowerBound, span.UpperBound, nil)
 	})

@@ -80,6 +80,27 @@ Dates are UTC; `--from` is inclusive and `--until` exclusive. Markdown links poi
 
 **Optional conversational coach:** `retrospect review --project app --coach /path/to/trusted-program` enables `/ask QUESTION` at the discussion prompt. The executable receives a single JSON object on stdin (`task`, `current`, `previous`, `examples`, `chat`, `question`) and returns plain text on stdout. Use a local program or an operator-managed wrapper with no tool permissions. Timeout: 60 seconds; reply limit: 64 KiB. No shell is used. Only `/ask` invokes it. It runs with your privileges and may send data outside your machine; never enable an untrusted program. Answers are advisory, not decisions.
 
+## Analyze any source from an MCP client
+
+Run `retrospect mcp --project app` as a local **stdio** server. Configure the same project and `RETROSPECT_HOME` in each trusted host. A typical client configuration is:
+
+```json
+{
+  "mcpServers": {
+    "retrospect": {
+      "command": "retrospect",
+      "args": ["mcp", "--project", "app"]
+    }
+  }
+}
+```
+
+Use an absolute executable path if the host lacks your shell PATH. Clients with a different configuration format need the same command and arguments. No network listener, agent SDK or model key is required. The client may send evidence to its own model; check its data policy first.
+
+Call `playbook`, then `patterns` (one example per pattern) and `context` with `pattern_id`. Both data tools accept optional `from` and `until` UTC dates. For example, a Claude client can inspect agy, OMP and VS Code Codex turns together. With consent call `save_finding` with `pattern_id`, `analyst`, `observation` and `experiment`. Another agent can read `findings` and challenge the hypothesis. Analyst names are self-reported. Use host approval controls for writes.
+
+`retrospect findings --project app` lists these notes locally. They never enter `brief` automatically: use `retrospect review --project app --pattern ID` for user decisions. `clear-reviews` removes both findings and decisions. Session deletion does not erase separately saved notes. The server cannot select other projects, import files, approve plans or delete data.
+
 ## Coordinate agents with the skill
 
 The installed skill lets your **current agent** interpret evidence in conversation. No second model or API key is needed. Ask it to review one project, check whether repeated approvals were necessary, and propose a small change before saving anything. Only share local excerpts with a hosted agent if you consent.
