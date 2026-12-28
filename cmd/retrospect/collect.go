@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,7 +22,8 @@ import (
 type collector struct {
 	db                      store.Store
 	source, project, format string
-	out                     io.Writer
+	out, warnings           io.Writer
+	diagnostics             string
 }
 
 func (c collector) read(r io.Reader) error {
@@ -31,7 +33,7 @@ func (c collector) read(r io.Reader) error {
 
 func (c collector) ingest(r io.Reader, snapshot *io.LimitedReader) (store.Counts, error) {
 	var events []action.Event
-	err := adapter.Decode(c.source, c.format, r, func(e action.Event) error {
+	info, err := adapter.Inspect(c.source, c.format, r, func(e action.Event) error {
 		events = append(events, e)
 		return nil
 	})
@@ -44,6 +46,25 @@ func (c collector) ingest(r io.Reader, snapshot *io.LimitedReader) (store.Counts
 	counts, err := c.db.Import(c.source, c.project, events)
 	if err != nil {
 		return store.Counts{}, err
+	}
+	if c.diagnostics == "json" {
+		scope := "input"
+		if snapshot != nil {
+			scope = "decoded_segment"
+		}
+		return counts, json.NewEncoder(c.out).Encode(struct {
+			Source string `json:"source"`
+			Scope  string `json:"scope"`
+			adapter.Diagnostics
+			Imported  int `json:"imported"`
+			Duplicate int `json:"duplicate"`
+			Skipped   int `json:"skipped"`
+		}{c.source, scope, info, counts.Added, counts.Duplicate, counts.Skipped})
+	}
+	if c.warnings != nil {
+		for _, warning := range info.Warnings {
+			fmt.Fprintf(c.warnings, "%s: %s\n", c.source, warning)
+		}
 	}
 	_, err = fmt.Fprintf(c.out, "added=%d duplicate=%d skipped=%d\n", counts.Added, counts.Duplicate, counts.Skipped)
 	return counts, err
@@ -71,11 +92,12 @@ type stamp struct {
 // committed prefix before skipping it, even after rotation or in-place edits.
 // Native parsers need their session state, so replay those snapshots.
 func (c collector) snapshot(path string, old stamp, next *stamp) error {
-	if c.format != "jsonl" {
-		switch c.source {
-		case "claude", "cursor", "agy", "omp", "codex", "opencode":
-			return c.file(path)
-		}
+	reader, err := adapter.Resolve(c.source, c.format)
+	if err != nil {
+		return err
+	}
+	if !reader.Resumable {
+		return c.file(path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -159,9 +181,10 @@ func (c collector) scan(patterns []string, seen map[string]stamp, diagnostics io
 }
 
 func collect(ctx context.Context, db store.Store, command string, args []string, in io.Reader, out, diagnostics io.Writer) error {
-	c := collector{db: db, out: out}
+	c := collector{db: db, out: out, warnings: diagnostics}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
+	flags.StringVar(&c.diagnostics, "diagnostics", "", "json per input or changed snapshot")
 	flags.StringVar(&c.source, "source", "", "enabled source name (required)")
 	flags.StringVar(&c.project, "project", "", "map this input to a project ID")
 	flags.StringVar(&c.format, "format", "auto", "auto (native if available) or jsonl (v1)")
@@ -171,6 +194,9 @@ func collect(ctx context.Context, db store.Store, command string, args []string,
 	}
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if c.diagnostics != "" && c.diagnostics != "json" {
+		return errors.New("diagnostics must be json")
 	}
 	if !action.ValidSource(c.source) {
 		return errors.New("supply --source with a lowercase source name")

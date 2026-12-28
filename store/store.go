@@ -107,12 +107,30 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			}
 			return put(b, session, total)
 		}
+		mappings := map[string]string{}
 		for i, e := range items {
 			if p.Excluded[project] || p.Excluded[e.Project] || p.Excluded[e.Workspace] {
 				counts.Skipped++
 				continue
 			}
-			if err := e.Prepare(source, project); err != nil {
+			target := project
+			if target == "" && e.Workspace != "" {
+				mapped, ok := mappings[e.Workspace]
+				if !ok {
+					var w Workspace
+					if _, err := get(b, key("workspace", e.Workspace), &w); err != nil {
+						return err
+					}
+					mapped = w.Project
+					mappings[e.Workspace] = mapped
+				}
+				target = mapped
+			}
+			if p.Excluded[target] {
+				counts.Skipped++
+				continue
+			}
+			if err := e.Prepare(source, target); err != nil {
 				return fmt.Errorf("item %d: %w", i+1, err)
 			}
 			if e.Project != lastProject || e.Session != lastID {
@@ -176,6 +194,12 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 func sameEvent(a, b action.Event) bool {
 	if a.Usage != nil && b.Usage != nil && *a.Usage == *b.Usage {
 		a.Usage = b.Usage
+	}
+	if a.TimeOrigin == "" {
+		b.TimeOrigin = ""
+	}
+	if a.IDOrigin == "" {
+		b.IDOrigin = ""
 	}
 	a.FileTime, b.FileTime = false, false
 	return a == b

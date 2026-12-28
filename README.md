@@ -23,7 +23,21 @@ The [sample](examples/demo.jsonl) contains two corrections about the package man
 
 ## Collect selected conversations
 
-All sources start disabled. `enable` grants permission; it does not scan your machine. Each import reads the file you name or a finite stream on stdin. Use a stable `--project` ID to connect agents and worktrees intentionally. Otherwise the exact event `project_id`, then `workspace`, is used. Paths, aliases and repositories are not automatically merged.
+All sources start disabled. `enable` grants permission; it does not scan your machine. Each import reads the file you name or a finite stream on stdin. Use a stable `--project` ID to connect agents and worktrees intentionally. Without an explicit override, a confirmed workspace mapping takes priority over event `project_id` and then `workspace`.
+
+```sh
+retrospect project register app .
+retrospect project alias app ../app-worktree
+retrospect project list
+retrospect capabilities
+retrospect import --source claude --diagnostics json session.jsonl
+```
+
+Register and alias show projects with the same Git origin when available and require a typed yes. Mappings apply to future imports with an exact workspace match. Use an absolute foreign path for a workspace on another machine. Inputs without workspace still require an explicit project when no project ID is present. Mappings do not move existing records. Exclusions apply to original and mapped IDs.
+
+Capabilities describe available reader features. The optional v1 fields `time_origin` and `id_origin` record actual provenance. Reports and MCP overview count event times by origin. Missing origins are unknown. Cursor can use request_clock, inherited or file_mtime. IDs may be native, derived or ordinal. Canonical producers can use provided.
+
+Diagnostics are per decoded input or watch segment. Records split into emitted, ignored and unknown. Partial counts emitted messages with unrecognized blocks. Emitted splits into imported, duplicate and skipped. Warnings flag unknown layouts or an input with no visible messages. Recognition is best effort and depends on known record types. The default output retains the existing counts and prints warnings to stderr.
 
 ```sh
 retrospect enable claude

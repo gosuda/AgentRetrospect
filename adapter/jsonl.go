@@ -10,6 +10,9 @@ import (
 
 // JSONL accepts v1 events from any opt-in source without a built-in adapter.
 func JSONL(r io.Reader, emit func(action.Event) error) error {
+	return decodeJSONL(r, emit, &Diagnostics{})
+}
+func decodeJSONL(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
 	dec := decoder(r)
 	dec.DisallowUnknownFields()
 	for i := 1; ; i++ {
@@ -30,6 +33,7 @@ func JSONL(r io.Reader, emit func(action.Event) error) error {
 		default:
 			return fmt.Errorf("invalid v1 JSON at event %d", i)
 		}
+		d.record(false)
 		if u := record.Usage; u != nil {
 			if u.Tokens == nil {
 				return fmt.Errorf("missing usage.tokens at event %d; omit usage if unknown", i)

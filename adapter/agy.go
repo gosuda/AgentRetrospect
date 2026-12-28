@@ -22,6 +22,9 @@ func agyTranscript(name string) bool {
 // Agy imports a named transcript. The steps themselves contain neither the
 // conversation ID nor the project, so retain the native directory layout.
 func Agy(r io.Reader, emit func(action.Event) error) error {
+	return decodeAgy(r, emit, &Diagnostics{})
+}
+func decodeAgy(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
 	var path string
 	if f, ok := r.(interface{ Name() string }); ok {
 		path = f.Name()
@@ -32,10 +35,13 @@ func Agy(r io.Reader, emit func(action.Event) error) error {
 	if !agyTranscript(filepath.Base(path)) || filepath.Base(logs) != "logs" || filepath.Base(generated) != ".system_generated" || !agyID.MatchString(id) {
 		return errors.New("agy requires a file named <conversation-uuid>/.system_generated/logs/transcript.jsonl or transcript_full.jsonl")
 	}
-	return agySteps(r, id, emit)
+	return inspectAgy(r, id, emit, d)
 }
 
 func agySteps(r io.Reader, session string, emit func(action.Event) error) error {
+	return inspectAgy(r, session, emit, &Diagnostics{})
+}
+func inspectAgy(r io.Reader, session string, emit func(action.Event) error, d *Diagnostics) error {
 	dec := decoder(r)
 	var turn string
 	for n := 1; ; n++ {
@@ -55,6 +61,7 @@ func agySteps(r io.Reader, session string, emit func(action.Event) error) error 
 		if err != nil || step.Index == nil || step.Time.IsZero() || step.Type == "" {
 			return fmt.Errorf("invalid agy transcript record %d", n)
 		}
+		d.record(step.Type != "GENERIC" && step.Type != "USER_INPUT" && step.Type != "PLANNER_RESPONSE" && step.Source != "TOOL" && step.Source != "SYSTEM")
 		user := step.Type == "USER_INPUT" && step.Source == "USER_EXPLICIT"
 		if step.Status != "DONE" || (!user && (turn == "" || step.Type != "PLANNER_RESPONSE" || step.Source != "MODEL")) {
 			continue
@@ -96,6 +103,7 @@ func agySteps(r io.Reader, session string, emit func(action.Event) error) error 
 				e.Type, e.Content = action.UsageOnly, ""
 			}
 		}
+		e.IDOrigin = "derived"
 		if err := emit(e); err != nil {
 			return err
 		}

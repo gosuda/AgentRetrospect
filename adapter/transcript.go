@@ -119,13 +119,19 @@ func cursorTime(raw json.RawMessage) time.Time {
 }
 
 func Claude(r io.Reader, emit func(action.Event) error) error {
-	return transcript(r, "claude", emit)
+	return decodeClaude(r, emit, &Diagnostics{})
+}
+func decodeClaude(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
+	return transcript(r, "claude", emit, d)
 }
 func Cursor(r io.Reader, emit func(action.Event) error) error {
-	return transcript(r, "cursor", emit)
+	return decodeCursor(r, emit, &Diagnostics{})
+}
+func decodeCursor(r io.Reader, emit func(action.Event) error, d *Diagnostics) error {
+	return transcript(r, "cursor", emit, d)
 }
 
-func transcript(r io.Reader, source string, emit func(action.Event) error) error {
+func transcript(r io.Reader, source string, emit func(action.Event) error, d *Diagnostics) error {
 	cursor := source == "cursor"
 	var session, turn, cwd, pathID string
 	var modified, requestTime time.Time
@@ -156,6 +162,7 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 		if err != nil {
 			return fmt.Errorf("invalid %s transcript at record %d", source, n)
 		}
+		d.record(false)
 		if row.IsSidechain || row.AgentID != "" {
 			recognized = true
 			continue
@@ -180,6 +187,11 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 			}
 		}
 		if role != "user" && role != "assistant" {
+			switch role {
+			case "system", "summary", "progress", "attachment", "file-history-snapshot", "queue-operation", "custom-title", "last-prompt", "permission-mode", "mode", "pr-link", "tool_call", "tool_result", "result", "thinking", "metadata", "turn_ended", "tool":
+			default:
+				d.Unknown++
+			}
 			continue
 		}
 		recognized = true
@@ -187,6 +199,7 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 			return fmt.Errorf("invalid %s message at record %d", source, n)
 		}
 		if row.Message.Role != "" && row.Message.Role != role {
+			d.Unknown++
 			continue
 		}
 		if (role == "user" && len(row.ToolUseResult) > 0 && string(row.ToolUseResult) != "null") || row.Subtype == "summary" || row.IsMeta || row.IsCompactSummary || row.IsSummary || row.Synthetic || row.IsSynthetic || row.Message.Model == "<synthetic>" {
@@ -215,6 +228,13 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 		if err != nil {
 			return err
 		}
+		if row.unknownContent() {
+			if text == "" {
+				d.Unknown++
+			} else {
+				d.Partial++
+			}
+		}
 		if parent := parents[row.ParentUUID]; parent != "" {
 			turn = parent
 		}
@@ -228,6 +248,11 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 			continue
 		}
 		e := action.Event{Version: 1, Source: source, Session: session, Workspace: cwd, ID: eventID, Turn: turn, Content: text, Time: row.Timestamp, Type: action.User}
+		e.TimeOrigin = "native"
+		e.IDOrigin = "native"
+		if row.UUID == "" {
+			e.IDOrigin = "ordinal"
+		}
 		if !user {
 			e.Type = action.Assistant
 			e.Model = row.Message.Model
@@ -236,8 +261,10 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 			if row.Millis != nil {
 				e.Time = time.UnixMilli(*row.Millis).UTC()
 			} else if user {
+				e.TimeOrigin = "request_clock"
 				e.Time = cursorTime(row.Message.Content)
 			} else {
+				e.TimeOrigin = "inherited"
 				e.Time = requestTime
 			}
 		}
@@ -247,6 +274,7 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 		if cursor && e.Time.IsZero() {
 			e.Time = modified
 			e.FileTime = true
+			e.TimeOrigin = "file_mtime"
 		}
 		if e.Time.IsZero() {
 			return fmt.Errorf("missing %s timestamp at record %d", source, n)
@@ -255,4 +283,33 @@ func transcript(r io.Reader, source string, emit func(action.Event) error) error
 			return err
 		}
 	}
+}
+
+func (r transcriptRow) unknownContent() bool {
+	raw := r.Message.Content
+	if len(raw) == 0 || string(raw) == "null" {
+		return true
+	}
+	if raw[0] == '"' {
+		return false
+	}
+	var parts []struct {
+		Type string
+		Text *string
+	}
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return true
+	}
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			if p.Text == nil {
+				return true
+			}
+		case "thinking", "redacted_thinking", "tool_use", "tool_result", "image", "document", "server_tool_use", "web_search_tool_result":
+		default:
+			return true
+		}
+	}
+	return false
 }
