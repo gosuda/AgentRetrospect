@@ -141,35 +141,20 @@ Record an observation or agreed experiment with `save_note`, supplying 1-50 dist
 
 ## Reflect on how decisions evolve
 
-With [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) installed, you can ask the agent already in your session questions like *"How has my approach to module boundaries changed over the last three months?"* or *"Review our recent refactors and what caused rework."* No second evaluator agent, judge model, or prompt score is involved.
+With [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) installed, you can ask the agent already in your session open-ended questions, from *"Why did we keep that retry path?"* to *"How has my approach to module boundaries changed over the last three months?"* There is no separate evaluator agent, developer score, or fixed retrospective ritual. Often a cited explanation is the entire answer.
 
-### The single-agent retrospective loop
+The skill keeps interpretation honest without forcing a template:
 
-1. **Retrieve cited turns across periods.** The agent compares earlier and later time windows (`from`, `until`) using `overview`, `search` (`context: true`), `sample`, and `read_turns`, plus `notes` for prior observations.
-2. **Separate what happened from interpretation.** Every observation cites exact turns (`source`, `session_id`, `turn_id`, `event_id`), states the literal exchange first, and offers an interpretation separately for you to confirm or correct. A follow-up correction in a transcript does not by itself establish whether the developer or the agent made a mistake.
-3. **Read each decision through three lenses, including what worked.**
-   - **Developer:** When did the required invariant become clear: known before the prompt, or uncovered during discussion?
-   - **Agent:** Did the agent check callers and surviving behavior before proposing an abstraction or deleting code?
-   - **Interaction:** Where did a phrase like *"simplify"* or *"clean up"* carry different meanings, and which turn resolved the ambiguity?
-   Supported findings include successful judgments and course changes worth repeating, not only friction.
-4. **Choose at most one experiment, then check follow-up evidence.** The agent proposes at most one concrete experiment. You can **accept, revise, or skip** it, and you choose what observable evidence would count as improvement. Accepted or revised experiments are stored via `save_note` (with consent) alongside baseline turn citations; nothing scores the developer or edits `AGENTS.md`, `CLAUDE.md`, or skills automatically.
+- **Facts stay separate from interpretation.** Observations cite exact turns (`source`, `session_id`, `turn_id`, `event_id`) and distinguish what was said from what the agent infers, so you can correct a misreading. A follow-up redirect in a transcript does not by itself show who made a mistake.
+- **Both friction and good calls count.** Worthwhile findings include course corrections and judgments worth repeating, alongside places where a word like *"simplify"* meant different things to each side.
+- **Exploration is not poor delegation.** Look at how two superficially similar follow-ups differ once you read the exchange:
 
-### Distinguishing omitted constraints from discovered constraints
-
-A retrospective is only useful if it tells avoidable rework apart from healthy design exploration. Compare two real patterns from conversation history:
-
-| Pattern | Example exchange | How the retrospective treats it |
+| Situation | Example exchange | Reading |
 | --- | --- | --- |
-| **Known constraint omitted upfront** | Turn `t1` (`u1`): *"Fix the WebSocket reconnect bug."*<br>Turn `t1` (`a1`): Agent patches reconnect backoff and reports `go test ./...` green.<br>Turn `t2` (`u2`): *"It still fails on a fresh client before the first page refresh."* | The developer already knew first-load connection was the broken symptom, and the agent verified compilation/unit tests rather than a fresh client. Good candidate for an experiment: **state the observable pass condition in the request (and verify it before reporting done).** |
-| **Constraint discovered during exploration** | Turn `t4` (`u4`): *"Simplify `BillingClient`."*<br>Turn `t4` (`a4`): Agent introduces a `RetryPolicy` interface.<br>Turn `t5` (`u5`): Inspecting the diff reveals idempotency keys must survive 429 retries, while the legacy batch branch has zero callers; developer rejects the new interface and deletes the dead branch instead. | The surviving invariant became clear *because* looking at a concrete proposal exposed what mattered. Changing course here was the right engineering call and **must not be treated as poor delegation.** Worth noting as a repeatable practice: name the surviving behavior before adding an abstraction or cutting a branch. |
+| **Known constraint omitted upfront** | Turn `t1` (`u1`): *"Fix the WebSocket reconnect bug."*<br>Turn `t1` (`a1`): Agent patches reconnect backoff and reports `go test ./...` green.<br>Turn `t2` (`u2`): *"It still fails on a fresh client before the first page refresh."* | First-load failure was the known symptom, while verification stopped at unit tests. Stating the observable pass condition upfront would likely have saved a round. |
+| **Constraint discovered during exploration** | Turn `t4` (`u4`): *"Simplify `BillingClient`."*<br>Turn `t4` (`a4`): Agent introduces a `RetryPolicy` interface.<br>Turn `t5` (`u5`): Reviewing the diff exposes that idempotency keys must survive 429 retries while the legacy batch branch has zero callers; the developer drops the new interface and deletes the dead branch instead. | Seeing a concrete proposal clarified which behavior actually had to survive. Changing course was good design work, not a faulty initial prompt. |
 
-### Checking whether an experiment helped
-
-When you revisit a note weeks later, the agent reads `notes` (using `recorded_at` and the cited baseline turns) and inspects comparable decisions after that timestamp:
-
-- **Compare earlier and later decisions** in the same project, citing exact turns on both sides.
-- **Surface counterexamples and changed constraints:** for example, a later task where introducing an interface *was* justified because a second transport arrived, or where freeze rules changed the scope.
-- **Say when evidence is insufficient.** If only one refactor occurred since `recorded_at`, or later tasks touched unrelated subsystems, the agent reports that there is not enough evidence yet to infer growth or an outcome.
+If you choose to try a working experiment and save it via `save_note` (with consent), you can revisit it later against newer turns (`recorded_at`), checking counterexamples and changed constraints, or noting plainly that there is not enough comparable work yet to draw a conclusion. Nothing edits `AGENTS.md`, `CLAUDE.md`, or skills automatically.
 
 ---
 
