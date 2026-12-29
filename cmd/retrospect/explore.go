@@ -5,11 +5,11 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gosuda/AgentRetrospect/action"
@@ -388,24 +388,23 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	return map[string]any{"matched_turns": count, "examples": recent}, nil
 }
 
-func addTokens(dst **int64, n int64) error {
-	if *dst == nil {
-		*dst = new(int64)
+func tokenTotal(t *action.Tokens) *int64 {
+	if t == nil {
+		return nil
 	}
-	if n > math.MaxInt64-**dst {
-		return errors.New("token total out of range")
-	}
-	**dst += n
-	return nil
+	v := t.Tokens
+	return &v
 }
 
 func explore(s *mcp.Server, db store.Store, project string) {
-	register(s, "overview", "Count messages, sessions, assistant turns (including unknown_turns without usage) and usage records by source and model. Token totals use record timestamps; null means no records of that kind.", func(q scope) (any, error) {
+	register(s, "overview", "Count messages, sessions, assistant turns (including unknown_turns without usage) and usage records by source and model. Shares turn-level attribution with report: delayed usage and blank usage models attach to the turn's first reply (or first usage event); null means no records of that kind.", func(q scope) (any, error) {
 		type modelCounts struct {
-			Replies   int    `json:"replies"`
-			Usage     int    `json:"usage_records"`
-			Measured  *int64 `json:"measured_tokens"`
-			Estimated *int64 `json:"estimated_tokens"`
+			Replies        int    `json:"replies"`
+			AssistantTurns int    `json:"assistant_turns"`
+			UnknownTurns   int    `json:"unknown_turns"`
+			Usage          int    `json:"usage_records"`
+			Measured       *int64 `json:"measured_tokens"`
+			Estimated      *int64 `json:"estimated_tokens"`
 		}
 		type counts struct {
 			TimeOrigins    map[string]int          `json:"time_origins"`
@@ -419,73 +418,53 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			Estimated      *int64                  `json:"estimated_tokens"`
 			Models         map[string]*modelCounts `json:"models,omitempty"`
 		}
-		out := map[string]*counts{}
-		seen := map[[2]string]bool{}
-		turnsSeen := map[[3]string]bool{}
-		turnsKnown := map[[3]string]bool{}
-		err := q.walk(db, project, func(e action.Event) error {
-			c := out[e.Source]
-			if c == nil {
-				c = &counts{TimeOrigins: map[string]int{}}
-				out[e.Source] = c
+		o, err := q.options(project)
+		if err != nil {
+			return nil, err
+		}
+		if !o.Until.IsZero() && !o.From.Before(o.Until) {
+			return nil, errors.New("use increasing dates")
+		}
+		o.Source = q.Source
+		rep, err := action.AnalyzeStream(func(visit func(action.Event) error) error {
+			err := db.ScanEvents(project, time.Time{}, time.Time{}, visit)
+			if errors.Is(err, store.ErrNoEvents) {
+				return nil
 			}
-			c.TimeOrigins[e.Clock()]++
-			id := [2]string{e.Source, e.Session}
-			if !seen[id] {
-				seen[id] = true
-				c.Sessions++
+			return err
+		}, o)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]*counts, len(rep.Current.Sources))
+		for src, summary := range rep.Current.Sources {
+			c := &counts{
+				TimeOrigins:    summary.TimeOrigins,
+				Sessions:       summary.Sessions,
+				Requests:       summary.Requests,
+				Replies:        summary.Replies,
+				AssistantTurns: summary.Usage.Turns,
+				UnknownTurns:   summary.Usage.UnknownTurns,
+				Usage:          summary.UsageRecords,
+				Measured:       tokenTotal(summary.Usage.Measured),
+				Estimated:      tokenTotal(summary.Usage.Estimated),
 			}
-			if e.Type == action.User {
-				c.Requests++
-			}
-			var mc *modelCounts
-			if e.Type == action.Assistant || e.Type == action.UsageOnly || e.Usage != nil {
-				tid := [3]string{e.Source, e.Session, e.Turn}
-				if !turnsSeen[tid] {
-					turnsSeen[tid] = true
-					c.AssistantTurns++
-					c.UnknownTurns++
-				}
-				if e.Usage != nil && !turnsKnown[tid] {
-					turnsKnown[tid] = true
-					c.UnknownTurns--
-				}
-				model := e.Model
-				if model == "" {
-					model = "unknown"
-				}
-				if c.Models == nil {
-					c.Models = map[string]*modelCounts{}
-				}
-				mc = c.Models[model]
-				if mc == nil {
-					mc = &modelCounts{}
-					c.Models[model] = mc
-				}
-			}
-			if e.Type == action.Assistant {
-				c.Replies++
-				mc.Replies++
-			}
-			if u := e.Usage; u != nil {
-				c.Usage++
-				mc.Usage++
-				total := &c.Measured
-				modelTotal := &mc.Measured
-				if u.Kind == "estimated" {
-					total = &c.Estimated
-					modelTotal = &mc.Estimated
-				}
-				if err := addTokens(total, u.Tokens); err != nil {
-					return err
-				}
-				if err := addTokens(modelTotal, u.Tokens); err != nil {
-					return err
+			if len(summary.Models) > 0 {
+				c.Models = make(map[string]*modelCounts, len(summary.Models))
+				for model, ms := range summary.Models {
+					c.Models[model] = &modelCounts{
+						Replies:        ms.Replies,
+						AssistantTurns: ms.Turns,
+						UnknownTurns:   ms.UnknownTurns,
+						Usage:          ms.UsageRecords,
+						Measured:       tokenTotal(ms.Measured),
+						Estimated:      tokenTotal(ms.Estimated),
+					}
 				}
 			}
-			return nil
-		})
-		return out, err
+			out[src] = c
+		}
+		return out, nil
 	})
 	register(s, "list_sessions", "Page sessions by first event in the period. Use next_offset for the next page.", func(q browse) (any, error) {
 		n, err := q.size()

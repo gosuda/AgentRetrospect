@@ -59,7 +59,7 @@ func bound(t time.Time) string {
 	return t.Format(time.RFC3339Nano)
 }
 
-func tokenLabel(t *tokens) string {
+func tokenLabel(t *Tokens) string {
 	if t == nil {
 		return "not recorded"
 	}

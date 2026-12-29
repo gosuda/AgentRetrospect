@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,7 +158,14 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	case "notes":
 		date("from", &opts.From)
 		date("until", &opts.Until)
-		flags.IntVar(&noteLimit, "limit", 0, "latest 1-500 notes (default all)")
+		flags.Func("limit", "latest 1-500 notes (default all)", func(s string) error {
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 1 || n > 500 {
+				return errors.New("use note limit 1-500")
+			}
+			noteLimit = n
+			return nil
+		})
 	case "delete-note":
 		flags.StringVar(&noteID, "id", "", "note ID (required)")
 	case "mcp":

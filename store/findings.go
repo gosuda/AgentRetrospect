@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,19 +71,45 @@ func (s Store) Notes(project string) ([]Note, error) {
 
 // NotesFiltered checks each cited EventRef against live records in the same read
 // snapshot and reports references whose session was later deleted in MissingEvidence.
+// A positive limit (1-500) scans backward from the window's upper bound and stops
+// as soon as limit matching notes are collected; limit 0 returns all matches.
 func (s Store) NotesFiltered(project string, from, until time.Time, limit int) ([]Note, error) {
 	if !action.ValidID(project) {
 		return nil, errors.New("invalid project")
 	}
 	if limit < 0 || limit > 500 {
-		return nil, errors.New("use note limit 0-500")
+		return nil, errors.New("use note limit 1-500")
 	}
 	if !from.IsZero() && !until.IsZero() && !from.Before(until) {
 		return nil, errors.New("use increasing dates")
 	}
-	out := []Note{}
+	out := make([]Note, 0, limit)
 	err := s.view(func(db *pebble.DB) error {
-		return scan(db, []string{"finding", project}, func(_, v []byte) error {
+		span := bounds("finding", project)
+		if !from.IsZero() && from.UTC().Year() >= 0 && from.UTC().Year() <= 9999 {
+			span.LowerBound = bounds("finding", project, stamp(from)).LowerBound
+		}
+		if !until.IsZero() && until.UTC().Year() >= 0 && until.UTC().Year() <= 9999 {
+			span.UpperBound = bounds("finding", project, stamp(until)).LowerBound
+		}
+		it, err := db.NewIter(span)
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		valid := false
+		step := it.Next
+		if limit > 0 {
+			valid = it.Last()
+			step = it.Prev
+		} else {
+			valid = it.First()
+		}
+		for ; valid; valid = step() {
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
 			var row struct {
 				Note
 				Observation string `json:"observation"`
@@ -91,7 +118,7 @@ func (s Store) NotesFiltered(project string, from, until time.Time, limit int) (
 				return err
 			}
 			if !from.IsZero() && row.At.Before(from) || !until.IsZero() && !row.At.Before(until) {
-				return nil
+				continue
 			}
 			if row.Observation != "" {
 				row.Text = row.Observation
@@ -109,14 +136,17 @@ func (s Store) NotesFiltered(project string, from, until time.Time, limit int) (
 				}
 			}
 			out = append(out, row.Note)
-			return nil
-		})
+			if limit > 0 && len(out) == limit {
+				break
+			}
+		}
+		return it.Error()
 	})
 	if err != nil {
 		return nil, err
 	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
+	if limit > 0 {
+		slices.Reverse(out)
 	}
 	return out, nil
 }

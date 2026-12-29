@@ -18,7 +18,7 @@ type period struct {
 
 type notesQuery struct {
 	period
-	Limit int `json:"limit,omitempty" jsonschema:"Return the latest 1-500 notes in chronological order; omit for all"`
+	Limit *int `json:"limit,omitempty" jsonschema:"Return the latest 1-500 notes in chronological order; omit for all"`
 }
 
 func (p period) options(project string) (action.ReportOptions, error) {
@@ -65,7 +65,14 @@ func server(db store.Store, project string, annotations bool) *mcp.Server {
 		if err != nil {
 			return nil, err
 		}
-		return db.NotesFiltered(project, o.From, o.Until, q.Limit)
+		limit := 0
+		if q.Limit != nil {
+			if *q.Limit < 1 || *q.Limit > 500 {
+				return nil, errors.New("use note limit 1-500")
+			}
+			limit = *q.Limit
+		}
+		return db.NotesFiltered(project, o.From, o.Until, limit)
 	})
 	register(s, "save_note", "With consent, append text citing 1-50 distinct visible messages. Saving a note does not approve a plan.", func(q store.NoteInput) (any, error) {
 		return db.SaveNote(project, q)

@@ -25,36 +25,49 @@ type Report struct {
 }
 
 type SourceSummary struct {
-	Sessions int   `json:"sessions"`
-	Requests int   `json:"requests"`
-	Replies  int   `json:"replies"`
-	Usage    usage `json:"usage"`
+	Sessions     int                     `json:"sessions"`
+	Requests     int                     `json:"requests"`
+	Replies      int                     `json:"replies"`
+	UsageRecords int                     `json:"usage_records"`
+	TimeOrigins  map[string]int          `json:"time_origins"`
+	Usage        UsageSummary            `json:"usage"`
+	Models       map[string]ModelSummary `json:"models,omitempty"`
+}
+
+type ModelSummary struct {
+	Replies      int     `json:"replies"`
+	UsageRecords int     `json:"usage_records"`
+	Turns        int     `json:"turns"`
+	Measured     *Tokens `json:"measured"`
+	Estimated    *Tokens `json:"estimated"`
+	UnknownTurns int     `json:"unknown_turns"`
 }
 
 type window struct {
-	From        time.Time                `json:"from,omitzero"`
-	Until       time.Time                `json:"until,omitzero"`
-	Requests    int                      `json:"requests"`
-	Replies     int                      `json:"replies"`
-	Sessions    int                      `json:"sessions"`
-	TimeOrigins map[string]int           `json:"time_origins"`
-	Usage       usage                    `json:"usage"`
-	Sources     map[string]SourceSummary `json:"sources,omitempty"`
-	Models      map[string]usage         `json:"models,omitempty"`
+	From         time.Time                `json:"from,omitzero"`
+	Until        time.Time                `json:"until,omitzero"`
+	Requests     int                      `json:"requests"`
+	Replies      int                      `json:"replies"`
+	Sessions     int                      `json:"sessions"`
+	UsageRecords int                      `json:"usage_records"`
+	TimeOrigins  map[string]int           `json:"time_origins"`
+	Usage        UsageSummary             `json:"usage"`
+	Sources      map[string]SourceSummary `json:"sources,omitempty"`
+	Models       map[string]ModelSummary  `json:"models,omitempty"`
 }
 
 func (w *window) contains(t time.Time) bool {
 	return w != nil && (w.From.IsZero() || !t.Before(w.From)) && (w.Until.IsZero() || t.Before(w.Until))
 }
 
-type usage struct {
+type UsageSummary struct {
 	Turns        int     `json:"turns"`
-	Measured     *tokens `json:"measured"`
-	Estimated    *tokens `json:"estimated"`
+	Measured     *Tokens `json:"measured"`
+	Estimated    *Tokens `json:"estimated"`
 	UnknownTurns int     `json:"unknown_turns"`
 }
 
-type tokens struct {
+type Tokens struct {
 	Tokens int64 `json:"tokens"`
 	Turns  int   `json:"turns"`
 }
@@ -64,68 +77,151 @@ type turnID struct {
 	session
 	turn string
 }
+
+type modelUsage struct {
+	replies             int
+	usageRecords        int
+	measured, estimated *Tokens
+}
+
 type turn struct {
 	first               time.Time
 	replied             bool
-	model               string
-	usageOrigins        map[string]int
-	measured, estimated *tokens
-	invalid             error
+	hasReplyModel       bool
+	defaultModel        string
+	activeModel         string
+	replies             int
+	usageRecords        int
+	origins             map[string]int
+	measured, estimated *Tokens
+	byModel             map[string]*modelUsage
 }
 
-func (t *turn) observe(e Event) {
+func (t *turn) observe(e Event) error {
 	if t.first.IsZero() || (!t.replied && e.Type == Assistant) {
 		t.first = e.Time
 	}
-	if e.Model != "" && (t.model == "" || (!t.replied && e.Type == Assistant)) {
-		t.model = e.Model
+	if e.Type == Assistant {
+		t.replied = true
+		t.replies++
 	}
-	t.replied = t.replied || e.Type == Assistant
-	if e.Type == UsageOnly {
-		if t.usageOrigins == nil {
-			t.usageOrigins = map[string]int{}
+	if e.Model != "" {
+		if t.defaultModel == "" || (!t.hasReplyModel && e.Type == Assistant) {
+			t.defaultModel = e.Model
 		}
-		t.usageOrigins[e.Clock()]++
+		if e.Type == Assistant {
+			t.hasReplyModel = true
+		}
+		t.activeModel = e.Model
 	}
+	modelKey := e.Model
+	if modelKey == "" {
+		modelKey = t.activeModel
+	}
+	if t.byModel == nil {
+		t.byModel = map[string]*modelUsage{}
+	}
+	mu := t.byModel[modelKey]
+	if mu == nil {
+		mu = &modelUsage{}
+		t.byModel[modelKey] = mu
+	}
+	if e.Type == Assistant {
+		mu.replies++
+	}
+	if t.origins == nil {
+		t.origins = map[string]int{}
+	}
+	t.origins[e.Clock()]++
 	if e.Usage == nil {
-		return
+		return nil
 	}
-	var bucket **tokens
+	t.usageRecords++
+	mu.usageRecords++
+	var turnBucket, modelBucket **Tokens
 	switch e.Usage.Kind {
 	case "measured":
-		bucket = &t.measured
+		turnBucket, modelBucket = &t.measured, &mu.measured
 	case "estimated":
-		bucket = &t.estimated
+		turnBucket, modelBucket = &t.estimated, &mu.estimated
 	default:
-		t.invalid = errors.New("invalid usage kind")
-		return
+		return errors.New("invalid usage kind")
 	}
-	if *bucket == nil {
-		*bucket = &tokens{Turns: 1}
+	if err := recordTurnTokens(turnBucket, e.Usage.Tokens); err != nil {
+		return err
 	}
-	if err := (*bucket).add(e.Usage.Tokens); err != nil {
-		t.invalid = err
-	}
+	return recordTurnTokens(modelBucket, e.Usage.Tokens)
 }
-func (t *tokens) add(n int64) error {
+
+func (t *turn) resolvedModels() (map[string]*modelUsage, error) {
+	fallback := t.defaultModel
+	if fallback == "" {
+		fallback = "unknown"
+	}
+	out := make(map[string]*modelUsage, len(t.byModel))
+	for k, mu := range t.byModel {
+		if k != "" {
+			cp := *mu
+			if mu.measured != nil {
+				m := *mu.measured
+				cp.measured = &m
+			}
+			if mu.estimated != nil {
+				e := *mu.estimated
+				cp.estimated = &e
+			}
+			out[k] = &cp
+		}
+	}
+	if pending := t.byModel[""]; pending != nil {
+		dst := out[fallback]
+		if dst == nil {
+			dst = &modelUsage{}
+			out[fallback] = dst
+		}
+		dst.replies += pending.replies
+		dst.usageRecords += pending.usageRecords
+		if pending.measured != nil {
+			if err := recordTurnTokens(&dst.measured, pending.measured.Tokens); err != nil {
+				return nil, err
+			}
+		}
+		if pending.estimated != nil {
+			if err := recordTurnTokens(&dst.estimated, pending.estimated.Tokens); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func recordTurnTokens(dst **Tokens, n int64) error {
+	if *dst == nil {
+		*dst = &Tokens{Turns: 1}
+	}
+	return (*dst).add(n)
+}
+
+func (t *Tokens) add(n int64) error {
 	if n < 0 || n > math.MaxInt64-t.Tokens {
 		return errors.New("token total out of range")
 	}
 	t.Tokens += n
 	return nil
 }
-func mergeTokens(dst **tokens, src *tokens) error {
+
+func mergeTokens(dst **Tokens, src *Tokens) error {
 	if src == nil {
 		return nil
 	}
 	if *dst == nil {
-		*dst = &tokens{}
+		*dst = &Tokens{}
 	}
 	(*dst).Turns++
 	return (*dst).add(src.Tokens)
 }
 
-func addTurnUsage(dst *usage, t *turn) error {
+func addTurnUsage(dst *UsageSummary, t *turn) error {
 	dst.Turns++
 	if t.measured == nil && t.estimated == nil {
 		dst.UnknownTurns++
@@ -134,6 +230,34 @@ func addTurnUsage(dst *usage, t *turn) error {
 		return err
 	}
 	return mergeTokens(&dst.Estimated, t.estimated)
+}
+
+func addModelUsage(dst *map[string]ModelSummary, model string, mu *modelUsage) error {
+	if *dst == nil {
+		*dst = map[string]ModelSummary{}
+	}
+	ms := (*dst)[model]
+	ms.Replies += mu.replies
+	ms.UsageRecords += mu.usageRecords
+	ms.Turns++
+	if mu.measured == nil && mu.estimated == nil {
+		ms.UnknownTurns++
+	}
+	if err := mergeTokens(&ms.Measured, mu.measured); err != nil {
+		return err
+	}
+	if err := mergeTokens(&ms.Estimated, mu.estimated); err != nil {
+		return err
+	}
+	(*dst)[model] = ms
+	return nil
+}
+
+func addOrigin(dst *map[string]int, origin string, n int) {
+	if *dst == nil {
+		*dst = map[string]int{}
+	}
+	(*dst)[origin] += n
 }
 
 type windowState struct {
@@ -164,28 +288,35 @@ func (w *window) recordSession(s session, state *windowState) SourceSummary {
 	return summary
 }
 
-// A later visible reply can move a usage-only turn into another window.
-// Attribute UsageOnly session presence and time origins to the owning turn's window.
+// Attribute every assistant turn (replies, usage records, session presence,
+// time origins, and resolved model buckets) atomically to t.first's window.
 func (r *Report) countUsage(turns map[turnID]*turn, currentState, compareState *windowState) error {
 	targets := []struct {
 		w     *window
 		state *windowState
 	}{{&r.Current, currentState}, {r.Comparison, compareState}}
 	for id, t := range turns {
+		var models map[string]*modelUsage
 		for _, target := range targets {
 			w := target.w
 			if !w.contains(t.first) {
 				continue
 			}
-			if t.invalid != nil {
-				return t.invalid
+			if models == nil {
+				var err error
+				models, err = t.resolvedModels()
+				if err != nil {
+					return err
+				}
 			}
 			summary := w.recordSession(id.session, target.state)
-			for origin, n := range t.usageOrigins {
-				if w.TimeOrigins == nil {
-					w.TimeOrigins = map[string]int{}
-				}
-				w.TimeOrigins[origin] += n
+			w.Replies += t.replies
+			summary.Replies += t.replies
+			w.UsageRecords += t.usageRecords
+			summary.UsageRecords += t.usageRecords
+			for origin, n := range t.origins {
+				addOrigin(&w.TimeOrigins, origin, n)
+				addOrigin(&summary.TimeOrigins, origin, n)
 			}
 			if err := addTurnUsage(&w.Usage, t); err != nil {
 				return err
@@ -193,19 +324,15 @@ func (r *Report) countUsage(turns map[turnID]*turn, currentState, compareState *
 			if err := addTurnUsage(&summary.Usage, t); err != nil {
 				return err
 			}
+			for model, mu := range models {
+				if err := addModelUsage(&w.Models, model, mu); err != nil {
+					return err
+				}
+				if err := addModelUsage(&summary.Models, model, mu); err != nil {
+					return err
+				}
+			}
 			w.Sources[id.source] = summary
-			model := t.model
-			if model == "" {
-				model = "unknown"
-			}
-			if w.Models == nil {
-				w.Models = map[string]usage{}
-			}
-			mu := w.Models[model]
-			if err := addTurnUsage(&mu, t); err != nil {
-				return err
-			}
-			w.Models[model] = mu
 		}
 	}
 	return nil
@@ -254,15 +381,15 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 		if e.Project != opts.Project || opts.Source != "" && e.Source != opts.Source {
 			return nil
 		}
-		if e.Type == Assistant || e.Type == UsageOnly || e.Usage != nil {
+		if e.Type == Assistant || e.Type == UsageOnly {
 			id := idOf(e)
 			if turns[id] == nil {
 				turns[id] = &turn{}
 			}
-			turns[id].observe(event)
+			return turns[id].observe(event)
 		}
-		if e.Type == UsageOnly {
-			return nil
+		if e.Usage != nil {
+			return errors.New("attach usage to an assistant message or a usage event")
 		}
 		if r.Current.contains(e.Time) {
 			r.Current.countMessage(event, current)
@@ -302,17 +429,11 @@ func (r Report) Write(w io.Writer, format string) error {
 
 func (w *window) countMessage(e Event, state *windowState) {
 	summary := w.recordSession(session{e.Source, e.Session}, state)
-	switch e.Type {
-	case User:
+	if e.Type == User {
 		w.Requests++
 		summary.Requests++
-	case Assistant:
-		w.Replies++
-		summary.Replies++
 	}
+	addOrigin(&w.TimeOrigins, e.Clock(), 1)
+	addOrigin(&summary.TimeOrigins, e.Clock(), 1)
 	w.Sources[e.Source] = summary
-	if w.TimeOrigins == nil {
-		w.TimeOrigins = map[string]int{}
-	}
-	w.TimeOrigins[e.Clock()]++
 }

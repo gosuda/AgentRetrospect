@@ -101,7 +101,7 @@ The default MCP server exposes seven read/note tools scoped to that single proje
 
 Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`), and `until` (exclusive UTC `YYYY-MM-DD`). Paged tools return `next_offset`; pass it back as `offset` (page size 1-50, default 10; concurrent imports can shift offsets). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
 
-`overview` sums `measured_tokens` and `estimated_tokens` across the same records counted in `usage_records`: an absent kind returns `null`, while a recorded zero returns `0`. Delayed usage events count at their own timestamp in `overview`, whereas CLI `report` attaches turn usage to the turn's first assistant reply (or first usage event when no reply exists).
+`overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
 Copy [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) into your host's skills folder for project evidence and decision retrospectives, or [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting.
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -156,7 +157,11 @@ func TestMCPProjectEvidence(t *testing.T) {
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"estimate","timestamp":"2026-02-02T01:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":7}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"more","timestamp":"2026-02-02T02:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":8}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"zero","timestamp":"2026-02-02T03:00:00Z","type":"usage","usage":{"kind":"measured","tokens":0}}`, "import", "--source", "demo")
-	if got := call(reader, "overview", map[string]any{"from": "2026-02-02"}); !strings.Contains(got, `"measured_tokens":0`) || !strings.Contains(got, `"estimated_tokens":15`) || !strings.Contains(got, `"usage_records":3`) {
+	// Delayed usage events for turn "t" (first reply on 2026-02-01) attach to 2026-02-01 in both overview and report.
+	if got := call(reader, "overview", map[string]any{"until": "2026-02-02"}); !strings.Contains(got, `"measured_tokens":0`) || !strings.Contains(got, `"estimated_tokens":15`) || !strings.Contains(got, `"usage_records":3`) || !strings.Contains(got, `"unknown_turns":0`) {
+		t.Fatal(got)
+	}
+	if got := call(reader, "overview", map[string]any{"from": "2026-02-02"}); !strings.Contains(got, `"requests":1`) || !strings.Contains(got, `"replies":0`) || !strings.Contains(got, `"assistant_turns":0`) || !strings.Contains(got, `"usage_records":0`) || !strings.Contains(got, `"measured_tokens":null`) || !strings.Contains(got, `"estimated_tokens":null`) {
 		t.Fatal(got)
 	}
 	for _, tc := range []struct{ role, session, want string }{
@@ -258,6 +263,7 @@ func TestMCPProjectEvidence(t *testing.T) {
 	// Verify multi-term intersection, model filter, overview denominators, and delete-note/missing_evidence.
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2026-03-01T00:00:00Z","type":"user_message","content":"Check v1 fallback for external webhook"}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"a1","timestamp":"2026-03-01T00:01:00Z","type":"assistant_message","content":"Verified v1 fallback and webhook path","model":"claude-opus","usage":{"kind":"measured","tokens":42}}
+{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"u1-late","timestamp":"2026-03-03T00:01:00Z","type":"usage","usage":{"kind":"measured","tokens":8}}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"u2","timestamp":"2026-03-02T00:00:00Z","type":"user_message","content":"Check v1 fallback internally"}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"a2","timestamp":"2026-03-02T00:01:00Z","type":"assistant_message","content":"Internal v1 fallback ok","model":"gpt-5"}`, "import", "--source", "demo")
 	sc := connect("strict", false)
@@ -267,10 +273,13 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if got := call(sc, "search", map[string]any{"terms": []string{"webhook", "v1 fallback"}, "context": true, "model": "claude-opus"}); !strings.Contains(got, `"matched_turns":1`) || !strings.Contains(got, `"event_id":"u1"`) {
 		t.Fatal(got)
 	}
-	if ov := call(sc, "overview", nil); !strings.Contains(ov, `"assistant_turns":2`) || !strings.Contains(ov, `"unknown_turns":1`) || !strings.Contains(ov, `"claude-opus"`) || !strings.Contains(ov, `"gpt-5"`) {
+	if ov := call(sc, "overview", nil); !strings.Contains(ov, `"assistant_turns":2`) || !strings.Contains(ov, `"unknown_turns":1`) || !strings.Contains(ov, `"measured_tokens":50`) || !strings.Contains(ov, `"claude-opus"`) || !strings.Contains(ov, `"gpt-5"`) || strings.Contains(ov, `"unknown":{`) {
 		t.Fatal(ov)
 	}
-	if rep := invoke(t, "", "report", "--project", "strict", "--source", "demo", "--format", "json"); !strings.Contains(rep, `"claude-opus"`) || !strings.Contains(rep, `"gpt-5"`) {
+	if ovAfter := call(sc, "overview", map[string]any{"from": "2026-03-03"}); ovAfter != "{}" {
+		t.Fatalf("delayed usage leaked into later overview window: %s", ovAfter)
+	}
+	if rep := invoke(t, "", "report", "--project", "strict", "--source", "demo", "--format", "json"); !strings.Contains(rep, `"tokens":50`) || !strings.Contains(rep, `"claude-opus"`) || !strings.Contains(rep, `"gpt-5"`) || strings.Contains(rep, `"unknown":{`) {
 		t.Fatal(rep)
 	}
 	var n1, n2 store.Note
@@ -286,6 +295,12 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 	if lim := call(sc, "notes", map[string]any{"limit": 1}); !strings.Contains(lim, n2.ID) || strings.Contains(lim, n1.ID) {
 		t.Fatal(lim)
+	}
+	if r, err := sc.CallTool(ctx, &mcp.CallToolParams{Name: "notes", Arguments: map[string]any{"limit": 0}}); err != nil || !r.IsError {
+		t.Fatal("accepted explicit 0 limit on MCP notes", err, r)
+	}
+	if run(ctx, []string{"notes", "--project", "strict", "--limit", "0"}, strings.NewReader(""), io.Discard, io.Discard) == nil {
+		t.Fatal("accepted --limit 0 on CLI notes")
 	}
 	invoke(t, "", "delete-note", "--project", "strict", "--id", n1.ID)
 	if after := invoke(t, "", "notes", "--project", "strict"); strings.Contains(after, n1.ID) || !strings.Contains(after, n2.ID) {
