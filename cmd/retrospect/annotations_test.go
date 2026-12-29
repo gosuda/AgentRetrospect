@@ -20,8 +20,11 @@ func TestClassificationLifecycle(t *testing.T) {
 			t.Fatal("accepted invalid batch")
 		}
 	}
-	if got := invoke(t, "", "annotations", "--project", "sample", "--topic", "tooling"); !strings.Contains(got, `"items":[]`) {
+	if got := invoke(t, "", "annotations", "--project", "sample", "--label", "topic=tooling"); !strings.Contains(got, `"items":[]`) {
 		t.Fatal(got)
+	}
+	if run(context.Background(), []string{"annotations", "--project", "sample", "--topic", "tooling"}, strings.NewReader(""), io.Discard, io.Discard) == nil {
+		t.Fatal("accepted removed shorthand axis flag")
 	}
 	if run(context.Background(), []string{"annotate", "--project", "other"}, strings.NewReader(batch(item)), io.Discard, io.Discard) == nil {
 		t.Fatal("cross-project write")
@@ -34,8 +37,8 @@ func TestClassificationLifecycle(t *testing.T) {
 	}
 	save(strings.Replace(item, "stance", "migration-phase", 1))
 	load()
-	got := invoke(t, "", "trends", "--project", "sample", "--source", "demo", "--interval", "quarter", "--from", "2026-01-03", "--until", "2026-01-10", "--topic", "tooling", "--topic", "dependencies", "--task", "setup")
-	if page := invoke(t, "", "annotations", "--project", "sample", "--label", "migration-phase=replace", "--topic", "tooling"); !strings.Contains(page, `"u1"`) || strings.Contains(page, `"u2"`) {
+	got := invoke(t, "", "trends", "--project", "sample", "--source", "demo", "--interval", "quarter", "--from", "2026-01-03", "--until", "2026-01-10", "--label", "topic=tooling", "--label", "topic=dependencies", "--label", "task=setup")
+	if page := invoke(t, "", "annotations", "--project", "sample", "--label", "migration-phase=replace", "--label", "topic=tooling"); !strings.Contains(page, `"u1"`) || strings.Contains(page, `"u2"`) {
 		t.Fatal(page)
 	}
 	if filtered := invoke(t, "", "trends", "--project", "sample", "--label", "migration-phase=preserve"); !strings.Contains(filtered, `"matched":0`) {
@@ -50,7 +53,7 @@ func TestClassificationLifecycle(t *testing.T) {
 		t.Fatal(got)
 	}
 	save(`{"ref":` + ref + `,"labels":{"intent":["correction"]}}`)
-	if got := invoke(t, "", "annotations", "--project", "sample", "--intent", "correction"); !strings.Contains(got, "u1") || strings.Contains(got, "tooling") {
+	if got := invoke(t, "", "annotations", "--project", "sample", "--label", "intent=correction"); !strings.Contains(got, "u1") || strings.Contains(got, "tooling") {
 		t.Fatal(got)
 	}
 	save(`{"ref":` + ref + `,"labels":{},"clear":true}`)

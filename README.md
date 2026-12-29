@@ -231,11 +231,11 @@ Send one UTF-8 JSON object per line using a JSON encoder. Each stream belongs to
 retrospect exclude app
 retrospect include app
 retrospect delete --project app --source omp --session SESSION_ID
-retrospect clear-reviews --project app
+retrospect clear-notes --project app
 retrospect clear-annotations --project app
 ```
 
-Exclusions match exact project and workspace strings before and after mapping. They block new imports while keeping stored records accessible. Deleting a session removes its labels and blocks replay; saved notes may still refer to deleted messages. **`clear-reviews` removes all notes, earlier findings and decisions** for the project. `clear-annotations` removes only labels. Logical deletion leaves source files, exports, backups and old storage pages untouched.
+Exclusions match exact project and workspace strings before and after mapping. They block new imports while keeping stored records accessible. Deleting a session removes its labels and blocks replay; saved notes may still refer to deleted messages. **`clear-notes` removes all notes, earlier findings and legacy decisions** for the project. `clear-annotations` removes only labels. Logical deletion leaves source files, exports, backups and old storage pages untouched.
 
 ## Development
 

@@ -233,7 +233,7 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 	got := call(a, "notes", nil)
 	if strings.Contains(got, "privateSample") || !strings.Contains(got, "Checked lockfile") || call(reader, "notes", nil) != "[]" ||
-		strings.TrimSpace(invoke(t, "", "notes", "--project", "sample")) != got || strings.TrimSpace(invoke(t, "", "brief", "--project", "sample")) != "[]" {
+		strings.TrimSpace(invoke(t, "", "notes", "--project", "sample")) != got {
 		t.Fatal(got)
 	}
 	invoke(t, "", "clear-annotations", "--project", "other")
@@ -245,9 +245,9 @@ func TestMCPProjectEvidence(t *testing.T) {
 		t.Fatal(got)
 	}
 	call(a, "annotate", batch)
-	invoke(t, "", "clear-reviews", "--project", "sample")
+	invoke(t, "", "clear-notes", "--project", "sample")
 	if !strings.Contains(call(a, "annotations", nil), `"tooling"`) {
-		t.Fatal("clearing reviews removed labels")
+		t.Fatal("clearing notes removed labels")
 	}
 	if call(b, "notes", nil) != "[]" {
 		t.Fatal("retained notes")

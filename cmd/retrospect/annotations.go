@@ -177,9 +177,6 @@ func classificationCommand(db store.Store, command string, args []string, in io.
 	if command != "annotate" {
 		q.scope.flags(f)
 		q.Labels = store.Labels{}
-		for _, axis := range []string{"task", "intent", "topic", "principle", "stance"} {
-			f.Func(axis, "required label (repeatable)", func(v string) error { q.Labels[axis] = append(q.Labels[axis], v); return nil })
-		}
 		f.Func("label", "required dimension=value (repeatable)", func(v string) error {
 			axis, value, ok := strings.Cut(v, "=")
 			if !ok {
