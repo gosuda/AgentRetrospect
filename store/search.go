@@ -25,21 +25,25 @@ const (
 
 // Use the smallest rune in the regexp (?i) equivalence class. Lowercasing
 // alone would miss pairs such as S/ſ and σ/ς. Collisions only add candidates.
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if 'a' <= r && r <= 'z' {
+			return r - ('a' - 'A')
+		}
+		return r
+	}
+	first := r
+	for next := unicode.SimpleFold(first); next != first; next = unicode.SimpleFold(next) {
+		r = min(r, next)
+	}
+	return r
+}
+
 func trigrams(text string, yield func(int) bool) {
 	var a, b uint64
 	n := 0
 	for _, r := range text {
-		if r < utf8.RuneSelf {
-			if 'a' <= r && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-		} else {
-			first := r
-			for next := unicode.SimpleFold(first); next != first; next = unicode.SimpleFold(next) {
-				r = min(r, next)
-			}
-		}
-		c := uint64(r)
+		c := uint64(foldRune(r))
 		if n >= 2 {
 			x := a<<42 | b<<21 | c
 			x ^= x >> 30
@@ -80,12 +84,6 @@ func (w *indexWriter) add(b *pebble.Batch, r record, ref []byte) error {
 	if err := b.Set(neighborKey(r), ref, nil); err != nil {
 		return err
 	}
-	return w.addText(b, ref, r.Content)
-}
-
-// Multiple postings can point to one event. candidateSet deduplicates by
-// event key before ordering, so an English hint never adds another turn.
-func (w *indexWriter) addText(b *pebble.Batch, ref []byte, text string) error {
 	if err := b.Set(docKey(w.project, w.count), ref, nil); err != nil {
 		return err
 	}
@@ -102,8 +100,8 @@ func (w *indexWriter) addText(b *pebble.Batch, ref []byte, text string) error {
 		p[offset/8] |= 1 << (offset % 8)
 		return true
 	}
-	trigrams(text, set)
-	wordsIn(text, func(_ int, w string) bool { return set(wordBucket(w)) })
+	trigrams(r.Content, set)
+	wordsIn(r.Content, func(_ int, word string) bool { return indexWord(word, set) })
 	w.count++
 	if w.count%pageDocs == 0 {
 		return w.flushPage(b)
@@ -139,15 +137,15 @@ func (w *indexWriter) finish(b *pebble.Batch) error {
 	if err := w.flushPage(b); err != nil {
 		return err
 	}
-	return put(b, key(searchVersion, w.project, "count-with-words"), w.count)
+	return put(b, key(searchVersion, w.project, "count-words"), w.count)
 }
 
 // Only projects that have used indexed search pay its write cost.
 func openIndex(r pebble.Reader, project string) (*indexWriter, error) {
 	w := &indexWriter{project: project}
-	// A trigram-only index lacks this marker. Rebuild under the same
-	// prefix so upgrades also remove old postings and document references.
-	ok, err := get(r, key(searchVersion, project, "count-with-words"), &w.count)
+	// Earlier trigram-only or ASCII-word indexes lack this marker. Rebuild
+	// under the same prefix so upgrades clear old postings and doc keys.
+	ok, err := get(r, key(searchVersion, project, "count-words"), &w.count)
 	if !ok || err != nil {
 		return nil, err
 	}
@@ -169,10 +167,6 @@ func (s Store) buildIndex(project string) error {
 		w := indexWriter{project: project}
 		b := db.NewIndexedBatch()
 		defer b.Close()
-		var enriched bool
-		if _, err := get(db, key("has-search-text", project), &enriched); err != nil {
-			return err
-		}
 		err := scan(db, []string{"event", project}, func(k, v []byte) error {
 			var row record
 			if json.Unmarshal(v, &row) != nil || row.Project != project {
@@ -180,16 +174,6 @@ func (s Store) buildIndex(project string) error {
 			}
 			if err := w.add(b, row, k); err != nil {
 				return err
-			}
-			if enriched {
-				if err := loadSearchText(db, &row.Event); err != nil {
-					return err
-				}
-				if row.SearchText != "" {
-					if err := w.addText(b, k, row.SearchText); err != nil {
-						return err
-					}
-				}
 			}
 			if b.Count() >= pageDocs*2 {
 				if err := b.Commit(pebble.Sync); err != nil {
@@ -272,10 +256,7 @@ func (s Store) ScanCandidates(project string, from, until time.Time, text string
 		})
 	}
 	if len(grams) == 0 {
-		if text == "" {
-			return s.ScanEvents(project, from, until, visit)
-		}
-		return s.scanWithText(project, from, until, visit)
+		return s.ScanEvents(project, from, until, visit)
 	}
 
 	return s.scanPostings(project, from, until, grams, context, visit)
@@ -315,7 +296,7 @@ func (s Store) scanPostings(project string, from, until time.Time, grams []int, 
 	}
 	// A concurrent deletion can invalidate the index between build and read.
 	if missing || broad {
-		return s.scanWithText(project, from, until, visit)
+		return s.ScanEvents(project, from, until, visit)
 	}
 	return nil
 }
@@ -346,9 +327,6 @@ func (s candidateSet) load(ref []byte) (*candidate, error) {
 	}
 	if r.Time.Before(s.from) || !s.until.IsZero() && !r.Time.Before(s.until) {
 		return nil, nil
-	}
-	if err := loadSearchText(s.db, &r.Event); err != nil {
-		return nil, err
 	}
 	s.rows[string(ref)] = r
 	return r, nil

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/gosuda/AgentRetrospect/action"
 )
 
@@ -79,85 +80,87 @@ func TestSearchIndexLifecycle(t *testing.T) {
 	check(time.Time{}, "0", "3", "4098", "4096", "4097", "4099", "4100")
 }
 
-func TestEnglishSearchTextLifecycle(t *testing.T) {
-	s, items := searchFixture(t, 2)
-	items[0].Content = "이 캐시가 꼭 필요한가요?"
-	items[1].Session = "other"
+func TestUnicodeWordsPrefixAndUpgrade(t *testing.T) {
+	s, items := searchFixture(t, 100)
+	items[0].Content = "테스트만 하고 커밋하지 마 (PR #14)"
+	items[1].Content = "api.v2 변경을 적용했습니다; pnpm 사용"
+	items[2].Content = "ſKς.한글+ project 140 npm"
+	items[3].Content = "currently testing **commit** foo*bar"
+	items[3].Session = "other"
 	if _, err := s.Import("demo", "", items); err != nil {
 		t.Fatal(err)
 	}
-	hint := SearchText{EventRef{"demo", "chat", "0", "0"}, "Is this cache necessary?"}
-	bad := hint
-	bad.Ref.Turn = "wrong"
-	if _, err := s.SaveSearchText("app", []SearchText{hint, bad}); err == nil {
-		t.Fatal("accepted wrong turn")
+	// Simulate an older trigram-only index marker to verify automatic upgrade.
+	if err := s.update(func(b *pebble.Batch) error {
+		return put(b, key(searchVersion, "app", "count"), len(items))
+	}); err != nil {
+		t.Fatal(err)
 	}
-	check := func(term string, want int) {
+	check := func(query string, want ...string) {
 		t.Helper()
-		n := 0
-		err := s.ScanCandidates("app", time.Time{}, time.Time{}, term, false, func(e action.Event) error {
-			if e.SearchText == hint.Text && e.Content == items[0].Content {
-				n++
+		q, err := ParseWords(query)
+		if err != nil {
+			t.Fatal(query, err)
+		}
+		var got []string
+		err = s.ScanWords("app", time.Time{}, time.Time{}, q, false, func(e action.Event) error {
+			if q.Index(e.Content) >= 0 {
+				got = append(got, e.ID)
 			}
 			return nil
 		})
-		if err != nil || n != want {
-			t.Fatal(term, n, err)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("%q: got %v, want %v (err=%v)", query, got, want, err)
 		}
 	}
-	check("cache", 0)
-	if n, err := s.SaveSearchText("app", []SearchText{hint}); err != nil || n != 1 {
-		t.Fatal(n, err)
+	check("커밋* 테스트*", "0")
+	check("14 pr", "0")
+	check("PR 14", "0")
+	check("적용* v2 API", "1")
+	check("pnpm", "1")
+	check("npm", "2")
+	check("npm*", "2")
+	check("sKσ 한글", "2")
+	check("sk* 한글*", "2")
+	check("test* testing", "3")
+	check("testing test*", "3")
+	check("**commit** bar foo", "3")
+	check("commit", "3")
+	// Broad query (>10% of project) must fall back cleanly to ordered scan.
+	var all []string
+	for i := 4; i < 100; i++ {
+		all = append(all, strconv.Itoa(i))
 	}
-	check("cache", 1)
-	check("Is", 1)
-	if c, err := s.Import("demo", "", items); err != nil || c.Duplicate != 2 {
-		t.Fatal(c, err)
-	}
+	check("ordinary build*", all...)
 	if err := s.Delete("app", "demo", "other"); err != nil {
 		t.Fatal(err)
 	}
-	check("cache", 1)
-	if err := s.Delete("app", "demo", "chat"); err != nil {
-		t.Fatal(err)
-	}
-	check("cache", 0)
+	check("test* commit")
+	check("커밋* 테스트*", "0")
 }
 
-func TestWordsAfterIndexAndBroadFallback(t *testing.T) {
-	s, rows := searchFixture(t, 100)
-	if _, err := s.Import("demo", "", rows); err != nil {
+func TestScanSessionMatchesTimelineWindow(t *testing.T) {
+	s, items := searchFixture(t, 6)
+	items[1].Session = "target"
+	items[2].Session = "target"
+	items[4].Session = "target"
+	if _, err := s.Import("demo", "", items); err != nil {
 		t.Fatal(err)
 	}
-	check := func(text string, want int) {
-		t.Helper()
-		q, err := ParseWords(text)
-		if err != nil {
-			t.Fatal(err)
-		}
-		count := 0
-		err = s.ScanWords("app", time.Time{}, time.Time{}, q, false, func(e action.Event) error {
-			if q.Index(e.Content) >= 0 || q.Index(e.SearchText) >= 0 {
-				count++
-			}
-			return nil
-		})
-		if err != nil || count != want {
-			t.Fatalf("%q: %d matches, want %d: %v", text, count, want, err)
-		}
+	var got []string
+	err := s.ScanSession("app", "demo", "target", items[2].Time, items[4].Time, func(e action.Event) error {
+		got = append(got, e.ID)
+		return nil
+	})
+	if err != nil || !slices.Equal(got, []string{"2"}) {
+		t.Fatalf("got %v, err=%v", got, err)
 	}
-	check("ci fix", 0)
-	for i := range rows {
-		rows[i].SearchText = "request fix CI failure"
+	if err := s.ScanSession("app", "demo", "missing", time.Time{}, time.Time{}, func(action.Event) error {
+		t.Fatal("visited missing session")
+		return nil
+	}); err != ErrNoEvents {
+		t.Fatalf("expected ErrNoEvents, got %v", err)
 	}
-	if _, err := s.Import("demo", "", rows); err != nil {
-		t.Fatal(err)
-	}
-	check("ci fix", 100)
-	check("FIX request fix CI", 100)
-	check("requesting", 0)
-	check("ordinary CI", 0)
-	check("ordinary request", 100)
 }
 
 func BenchmarkLiteralSearch(b *testing.B) {

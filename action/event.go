@@ -26,7 +26,6 @@ type Event struct {
 	Time       time.Time `json:"timestamp"`
 	Type       string    `json:"type"`
 	Content    string    `json:"content,omitempty"`
-	SearchText string    `json:"search_text,omitempty"` // Optional retrieval hint, stored separately.
 	Provider   string    `json:"provider,omitempty"`
 	Model      string    `json:"model,omitempty"`
 	Usage      *Usage    `json:"usage,omitempty"`

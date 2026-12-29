@@ -65,7 +65,6 @@ The default server exposes seven tools:
 | `sample` | Draw a uniform sample of user requests without replacement. |
 | `notes` | Read saved observations, including earlier findings. |
 | `save_note` | Append an observation citing messages in this project. |
-| `save_search_text` | Attach English search terms to existing messages without changing the transcript. |
 
 Discovery and message tools accept `source`, `from` and `until`. Pass `next_offset` as `offset` for paged results. `read_turns` takes `source`, `session_id` and 1–50 `turn_ids`; join consecutive chunks of the same event across pages. Concurrent imports may shift offsets.
 
@@ -91,28 +90,21 @@ For example, your agent can use the surrounding turns to:
 - **Distinguish a pivot from a loop** by checking whether a repeated request followed new evidence or a missed constraint.
 - **Revisit a decision** by comparing the original constraint with the current code and tests instead of adding a permanent rule.
 
-### Search across languages
+### Search unordered words and multilingual projects
 
-The [retrospective skill](skill/agent-retrospect/SKILL.md) asks the host to describe each message in compact English: action, object and any constraints. For “테스트만 하고 커밋하지 마”, a host can store `request run test only do not commit`. Search returns the original `content` and this separate `search_text`.
+Add `--words` (or `{"words":true}` in MCP `search`) to match 1–16 distinct Unicode words or numbers in **any order** within a message. Punctuation and symbols separate words (`api.v2` splits into `api` and `v2`, `PR #14` into `PR` and `14`). Append `*` to a word to match inflections or Korean particles/endings from the start of a word without matching inner substrings:
 
 ```sh
-retrospect context --project app --words --text "commit test"
-retrospect explore --project app --missing-search-text
+retrospect context --project app --words --text "test* commit*"
+retrospect context --project app --words --text "테스트* 커밋*"
+retrospect explore --project app --words --text "API v2 적용*"
 ```
 
-MCP `search` accepts `{"words":true,"text":"commit test","context":true}`. Word mode requires all 1–16 distinct ASCII terms in any order in **one field**. Punctuation separates words. Matching ignores case, not word endings. Omit `words` for literal phrases, substrings and Korean. Check the original before drawing conclusions: a match for `commit` is not approval to commit.
-
-JSONL producers can supply `search_text` on user and assistant events, including an exact replay. Native collectors never call a model. For existing messages, use `search` with `missing_search_text: true` and submit the returned references to `save_search_text`:
-
-```json
-{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"search_text":"request run test only do not commit"}]}
-```
-
-Read the first missing page again after saving. Each batch adds up to 50 hints (1,024 bytes each). Existing hints are skipped; an invalid reference rejects the batch. Deleting a session removes its hints.
+`npm` matches `npm` and never `pnpm`; `테스트*` matches `테스트`, `테스트만` and `테스트했습니다`. Omit `words` for exact contiguous phrases and symbol substrings. When a project mixes Korean and English conversations, have your agent run two or three focused queries across both languages (for example `fallback` and `폴백*`, or `commit*` and `커밋*`) and verify the surrounding turns before drawing conclusions: a match for `commit` is not approval to commit.
 
 ### Search on large projects
 
-The first word search or literal search of three or more Unicode characters builds local word and trigram postings from sanitized messages and hints. This first lookup takes longer and holds the database lock. Older trigram-only indexes rebuild once. Later imports update the index automatically. Deleting a session drops the project's index; the next eligible search rebuilds it from the remaining records.
+The first word search or literal search of three or more Unicode characters builds local word, prefix and trigram postings from the project's sanitized messages. This first lookup takes longer and holds the database lock. Older trigram-only indexes rebuild once. Later imports update the index automatically. Deleting a session drops the project's index; the next eligible search rebuilds it from the remaining records.
 
 `explore --text`, `context --text` and MCP `search` use the same index. Each result is checked against the message text, so punctuation, case-insensitive matching and Korean text work as before. Short or very common terms use an ordered scan. For faster lookups, include a distinctive phrase or identifier.
 

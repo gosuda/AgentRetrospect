@@ -33,8 +33,7 @@ type browse struct {
 type searchQuery struct {
 	browse
 	Text    string `json:"text,omitempty"`
-	Words   bool   `json:"words,omitempty" jsonschema:"Match all ASCII words in text in any order in one field"`
-	Pending bool   `json:"missing_search_text,omitempty" jsonschema:"List messages without search text for incremental indexing; omit text and context"`
+	Words   bool   `json:"words,omitempty" jsonschema:"Match all Unicode words in text in any order; append * to a word for prefix matching"`
 	Role    string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
 	Context bool   `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
 }
@@ -80,8 +79,8 @@ func (q searchQuery) walkText(db store.Store, project string, match *textMatch, 
 		return visit(e)
 	}
 	switch {
-	case q.Pending:
-		err = db.ScanPending(project, o.From, o.Until, emit)
+	case q.Source != "" && q.Session != "":
+		err = db.ScanSession(project, q.Source, q.Session, o.From, o.Until, visit)
 	case q.Words:
 		err = db.ScanWords(project, o.From, o.Until, match.words, q.Context, emit)
 	default:
@@ -103,9 +102,8 @@ func exploreCommand(db store.Store, args []string, out, diagnostics io.Writer) e
 	q.scope.flags(f)
 	q.page.flags(f)
 	f.StringVar(&q.Session, "session", "", "session ID")
-	f.StringVar(&q.Text, "text", "", "case-insensitive literal text")
-	f.BoolVar(&q.Words, "words", false, "require all ASCII words in --text in any order")
-	f.BoolVar(&q.Pending, "missing-search-text", false, "list messages still missing search text")
+	f.StringVar(&q.Text, "text", "", "case-insensitive literal text or --words terms")
+	f.BoolVar(&q.Words, "words", false, "require all Unicode words in --text in any order (append * for prefix)")
 	f.StringVar(&q.Role, "role", "", "user or assistant (default both)")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -154,9 +152,6 @@ type textMatch struct {
 }
 
 func (q searchQuery) matcher() (*textMatch, error) {
-	if q.Pending && (q.Words || q.Text != "" || q.Context) {
-		return nil, errors.New("list missing search text without text, words or context")
-	}
 	if q.Words {
 		words, err := store.ParseWords(q.Text)
 		if err != nil {
@@ -184,16 +179,6 @@ func (m *textMatch) index(text string) int {
 	return -1
 }
 
-func (m *textMatch) start(e action.Event) int {
-	if offset := m.index(e.Content); offset >= 0 {
-		return offset
-	}
-	if e.SearchText != "" && m.index(e.SearchText) >= 0 {
-		return 0
-	}
-	return -1
-}
-
 func (q searchQuery) messages(db store.Store, project string, turns []string) (results, error) {
 	out := results{Items: []action.Event{}}
 	n, err := q.size()
@@ -215,7 +200,7 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 		}
 		start := 0
 		if match != nil {
-			start = match.start(e)
+			start = match.index(e.Content)
 			if start < 0 {
 				return nil
 			}
@@ -327,7 +312,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 		}
 		start := -1
 		if q.Role == "" || e.Type == q.Role+"_message" {
-			start = match.start(e)
+			start = match.index(e.Content)
 		}
 		if start >= 0 {
 			e = previewAt(e, start)
@@ -426,7 +411,7 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			Next  *int            `json:"next_offset,omitempty"`
 		}{Items: []store.Session{}}
 		seen := map[[2]string]int{}
-		err = q.walk(db, project, func(e action.Event) error {
+		err = (searchQuery{browse: q}).walkText(db, project, nil, func(e action.Event) error {
 			if q.Session != "" && q.Session != e.Session {
 				return nil
 			}
@@ -450,11 +435,11 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		})
 		return out, err
 	})
-	register(s, "search", "Search original content and English hints by literal text or unordered words. Set context=true for recent exchanges (no offset). Browse a source and session_id, or request missing_search_text for backfill.", func(q searchQuery) (any, error) {
+	register(s, "search", "Search messages by literal text or unordered Unicode words (words=true, append * for prefix). Set context=true for recent exchanges (no offset), or supply source and session_id to browse one session.", func(q searchQuery) (any, error) {
 		if q.Context {
 			return q.exchanges(db, project)
 		}
-		if !q.Pending && strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
+		if strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
 			return nil, errors.New("supply text or source and session_id")
 		}
 		return q.messages(db, project, nil)

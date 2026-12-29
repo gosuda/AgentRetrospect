@@ -132,8 +132,6 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 				counts.Skipped++
 				continue
 			}
-			hint := e.SearchText
-			e.SearchText = ""
 			if err := e.Prepare(source, target); err != nil {
 				return fmt.Errorf("item %d: %w", i+1, err)
 			}
@@ -163,25 +161,6 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			if err != nil {
 				return err
 			}
-			if !found || hint != "" {
-				if e.Project != indexProject {
-					if index != nil {
-						if err := index.finish(b); err != nil {
-							return err
-						}
-					}
-					indexProject = e.Project
-					index, err = openIndex(b, e.Project)
-					if err != nil {
-						return err
-					}
-				}
-				if hint != "" {
-					if _, err := saveHint(b, index, e, id, hint); err != nil {
-						return fmt.Errorf("item %d: %w", i+1, err)
-					}
-				}
-			}
 			if found {
 				// Timestamp-free Cursor snapshots have a new mtime after every append.
 				if e.FileTime {
@@ -203,6 +182,18 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			}
 			if err := put(b, id, row); err != nil {
 				return err
+			}
+			if e.Project != indexProject {
+				if index != nil {
+					if err := index.finish(b); err != nil {
+						return err
+					}
+				}
+				indexProject = e.Project
+				index, err = openIndex(b, e.Project)
+				if err != nil {
+					return err
+				}
 			}
 			if index != nil {
 				if err := index.add(b, row, id); err != nil {
@@ -258,7 +249,7 @@ func (s Store) Delete(project, source, session string) error {
 		}); err != nil {
 			return err
 		}
-		for _, prefix := range []string{"event", "annotation", "search-text"} {
+		for _, prefix := range []string{"event", "annotation"} {
 			span := bounds(prefix, project, source, session)
 			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
 				return err
@@ -318,6 +309,23 @@ func (s Store) Events(project string) ([]action.Event, error) {
 }
 func (s Store) SessionEvents(project, source, session, turn string) ([]action.Event, error) {
 	return s.events([]string{"event", project, source, session}, turn)
+}
+
+// ScanSession reads only one session's events instead of walking the project timeline.
+func (s Store) ScanSession(project, source, session string, from, until time.Time, visit func(action.Event) error) error {
+	rows, err := s.events([]string{"event", project, source, session}, "")
+	if err != nil {
+		return err
+	}
+	for _, e := range rows {
+		if !from.IsZero() && e.Time.Before(from) || !until.IsZero() && !e.Time.Before(until) {
+			continue
+		}
+		if err := visit(e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s Store) events(prefix []string, turn string) ([]action.Event, error) {
