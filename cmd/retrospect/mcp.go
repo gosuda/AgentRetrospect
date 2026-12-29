@@ -16,6 +16,11 @@ type period struct {
 	Until string `json:"until,omitempty" jsonschema:"Exclusive UTC date YYYY-MM-DD"`
 }
 
+type notesQuery struct {
+	period
+	Limit *int `json:"limit,omitempty" jsonschema:"Return the latest 1-500 notes in chronological order; omit for all"`
+}
+
 func (p period) options(project string) (action.ReportOptions, error) {
 	o := action.ReportOptions{Project: project}
 	for _, x := range []struct {
@@ -55,8 +60,19 @@ func server(db store.Store, project string, annotations bool) *mcp.Server {
 	if annotations {
 		classificationTools(s, db, project)
 	}
-	register(s, "notes", "Read project notes and prior findings. References were checked at write time; deleted sessions may no longer resolve.", func(struct{}) (any, error) {
-		return db.Notes(project)
+	register(s, "notes", "Read project notes and prior findings. Any cited reference whose session was later deleted appears in missing_evidence.", func(q notesQuery) (any, error) {
+		o, err := q.options(project)
+		if err != nil {
+			return nil, err
+		}
+		limit := 0
+		if q.Limit != nil {
+			if *q.Limit < 1 || *q.Limit > 500 {
+				return nil, errors.New("use note limit 1-500")
+			}
+			limit = *q.Limit
+		}
+		return db.NotesFiltered(project, o.From, o.Until, limit)
 	})
 	register(s, "save_note", "With consent, append text citing 1-50 distinct visible messages. Saving a note does not approve a plan.", func(q store.NoteInput) (any, error) {
 		return db.SaveNote(project, q)

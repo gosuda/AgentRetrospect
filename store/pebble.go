@@ -67,7 +67,7 @@ func (databaseLogger) Infof(format string, args ...any) {
 
 func (s Store) withDB(opts *pebble.Options, fn func(*pebble.DB) error) error {
 	opts.Logger = databaseLogger{pebble.DefaultLogger}
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
 	for {
 		db, err := pebble.Open(s.path, opts)
 		if err == nil {

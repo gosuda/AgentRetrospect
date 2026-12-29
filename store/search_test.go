@@ -79,6 +79,114 @@ func TestSearchIndexLifecycle(t *testing.T) {
 	check(time.Time{}, "0", "3", "4098", "4096", "4097", "4099", "4100")
 }
 
+func TestScanTermsAndScanSessionIntegrity(t *testing.T) {
+	s, items := searchFixture(t, 50)
+	items[5].Content = "keep v1 fallback for external webhook clients"
+	items[12].Content = "keep v1 fallback internally"
+	items[19].Content = "external webhook retry"
+	items[19].Session = "target"
+	items[25].Content = "폴백 유지 및 외부 웹훅 호환성"
+	items[25].Session = "target"
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+	var hits []string
+	err := s.ScanTerms("app", time.Time{}, time.Time{}, []string{"v1 fallback", "webhook"}, false, func(e action.Event) error {
+		if regexp.MustCompile(`(?i)v1 fallback`).MatchString(e.Content) && regexp.MustCompile(`(?i)webhook`).MatchString(e.Content) {
+			hits = append(hits, e.ID)
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(hits, []string{"5"}) {
+		t.Fatalf("ScanTerms got %v, err=%v", hits, err)
+	}
+	var sessionHits []string
+	err = s.ScanSession("app", "demo", "target", items[19].Time, items[25].Time, func(e action.Event) error {
+		sessionHits = append(sessionHits, e.ID)
+		return nil
+	})
+	if err != nil || !slices.Equal(sessionHits, []string{"19"}) {
+		t.Fatalf("ScanSession got %v, err=%v", sessionHits, err)
+	}
+	if err := s.ScanSession("", "demo", "target", time.Time{}, time.Time{}, func(action.Event) error { return nil }); err == nil {
+		t.Fatal("accepted empty project in ScanSession")
+	}
+}
+
+func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
+	s, items := searchFixture(t, 2)
+	items[1].Session = " doomed "
+	items[1].Session = "doomed"
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Notes(""); err == nil {
+		t.Fatal("accepted empty project in Notes")
+	}
+	first, err := s.SaveNote("app", NoteInput{
+		Text: "spans two sessions",
+		Evidence: []EventRef{
+			{Source: "demo", Session: "chat", Turn: "0", ID: "0"},
+			{Source: "demo", Session: "doomed", Turn: "1", ID: "1"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.SaveNote("app", NoteInput{
+		Text:     "surviving note",
+		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete("app", "demo", "doomed"); err != nil {
+		t.Fatal(err)
+	}
+	notes, err := s.Notes("app")
+	if err != nil || len(notes) != 2 || len(notes[0].MissingEvidence) != 1 || notes[0].MissingEvidence[0].Session != "doomed" || len(notes[1].MissingEvidence) != 0 {
+		t.Fatalf("missing_evidence mismatch: %+v %v", notes, err)
+	}
+	limited, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 1)
+	if err != nil || len(limited) != 1 || limited[0].ID != second.ID {
+		t.Fatalf("limit failed: %+v %v", limited, err)
+	}
+	third, err := s.SaveNote("app", NoteInput{
+		Text:     "latest note",
+		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	twoLatest, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 2)
+	if err != nil || len(twoLatest) != 2 || twoLatest[0].ID != second.ID || twoLatest[1].ID != third.ID {
+		t.Fatalf("reverse limit order failed: %+v %v", twoLatest, err)
+	}
+	windowed, err := s.NotesFiltered("app", first.At, third.At, 1)
+	if err != nil || len(windowed) != 1 || windowed[0].ID != second.ID {
+		t.Fatalf("bounded window + limit failed: %+v %v", windowed, err)
+	}
+	if _, err := s.NotesFiltered("app", time.Time{}, time.Time{}, -1); err == nil {
+		t.Fatal("accepted negative note limit")
+	}
+	if _, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 501); err == nil {
+		t.Fatal("accepted note limit > 500")
+	}
+	if err := s.DeleteNote("app", "note-does-not-exist"); err == nil {
+		t.Fatal("deleted non-existent note")
+	}
+	if err := s.DeleteNote("app", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteNote("app", third.ID); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := s.Notes("app")
+	if err != nil || len(remaining) != 1 || remaining[0].ID != second.ID {
+		t.Fatalf("unexpected remaining notes: %+v %v", remaining, err)
+	}
+}
+
 func BenchmarkLiteralSearch(b *testing.B) {
 	s, items := searchFixture(b, 20000)
 	const text = "rare.lockfile"

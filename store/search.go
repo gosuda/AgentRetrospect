@@ -232,12 +232,32 @@ func (w *indexWriter) candidates(db *pebble.DB, grams []int) ([]int, bool, error
 // caller verifies the actual text and applies its source, session and role
 // filters. With context, include the surrounding messages in each session.
 func (s Store) ScanCandidates(project string, from, until time.Time, text string, context bool, visit func(action.Event) error) error {
-	// Spread probes across the phrase so a common prefix cannot hide a
-	// selective suffix. Any subset of the query's trigrams is sufficient.
+	var terms []string
+	if text != "" {
+		terms = []string{text}
+	}
+	return s.ScanTerms(project, from, until, terms, context, visit)
+}
+
+// ScanTerms intersects trigram postings across all terms of 3+ Unicode runes
+// so multi-term literal queries narrow candidates before full text verification.
+func (s Store) ScanTerms(project string, from, until time.Time, terms []string, context bool, visit func(action.Event) error) error {
+	// Spread probes across each eligible phrase so a common prefix cannot hide
+	// a selective suffix. Any subset of the required trigrams is sound.
 	var grams []int
-	if utf8.ValidString(text) {
+	budget := 8
+	if len(terms) > 1 {
+		budget = max(2, 16/len(terms))
+	}
+	for _, text := range terms {
+		if !utf8.ValidString(text) {
+			continue
+		}
 		n := utf8.RuneCountInString(text) - 2
-		step := max(1, (n+6)/7)
+		if n <= 0 {
+			continue
+		}
+		step := max(1, (n+budget-2)/(budget-1))
 		i := 0
 		trigrams(text, func(g int) bool {
 			if (i%step == 0 || i == n-1) && !slices.Contains(grams, g) {

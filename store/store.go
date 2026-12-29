@@ -311,6 +311,26 @@ func (s Store) SessionEvents(project, source, session, turn string) ([]action.Ev
 	return s.events([]string{"event", project, source, session}, turn)
 }
 
+// ScanSession reads only one session's events instead of walking the project timeline.
+func (s Store) ScanSession(project, source, session string, from, until time.Time, visit func(action.Event) error) error {
+	if !action.ValidID(project) {
+		return errors.New("invalid project ID")
+	}
+	rows, err := s.events([]string{"event", project, source, session}, "")
+	if err != nil {
+		return err
+	}
+	for _, e := range rows {
+		if !from.IsZero() && e.Time.Before(from) || !until.IsZero() && !e.Time.Before(until) {
+			continue
+		}
+		if err := visit(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s Store) events(prefix []string, turn string) ([]action.Event, error) {
 	var rows []record
 	err := s.view(func(db *pebble.DB) error {

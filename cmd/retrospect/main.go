@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,10 +29,11 @@ const help = `retrospect: explore local conversation history with your agent
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
-  explore --project ID [--text TEXT] [--role user|assistant] [--source NAME]
+  explore --project ID [--text TEXT ...] [--role user|assistant] [--model ID] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID [--annotations]     serve project tools on stdio
-  notes --project ID                  read notes and prior findings
+  notes --project ID [--from DATE --until DATE] [--limit N]
+  delete-note --project ID --id ID    erase one saved note by ID
   annotate --project ID               replace request labels from a JSON batch on stdin
   annotations --project ID [--unclassified] [--offset N --limit N]
   trends --project ID [--interval day|week|month|quarter|year|all]
@@ -40,10 +42,10 @@ const help = `retrospect: explore local conversation history with your agent
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
-  report --project ID [--from DATE --until DATE] [--format markdown|json]
+  report --project ID [--source NAME] [--from DATE --until DATE] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
-  context --project ID --text TEXT [--source NAME] [--session ID] [--role user|assistant]
-          [--limit 6] [--from DATE --until DATE]
+  context --project ID --text TEXT [--text TEXT ...] [--source NAME] [--session ID]
+          [--role user|assistant] [--model ID] [--limit 6] [--from DATE --until DATE]
   show --project ID --source NAME --session ID [--turn ID]
   clear-notes --project ID            erase notes, prior findings and legacy decisions, not labels
   clear-annotations --project ID      erase only this project's request labels
@@ -119,7 +121,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "mcp", "notes", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
+	case "mcp", "notes", "delete-note", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
 		return projectCommand(ctx, db, command, args, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
@@ -130,7 +132,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var opts action.ReportOptions
-	var source, session, turn string
+	var source, session, turn, noteID string
+	var noteLimit int
 	flags.StringVar(&opts.Project, "project", "", "project ID (required)")
 	date := func(name string, dst *time.Time) {
 		flags.Func(name, "UTC date (YYYY-MM-DD)", func(s string) error { t, err := time.Parse(time.DateOnly, s); *dst = t; return err })
@@ -149,11 +152,26 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		query.scope.flags(flags)
 		flags.StringVar(&query.Session, "session", "", "session ID")
 		flags.StringVar(&query.Role, "role", "", "match user or assistant messages (default both)")
-		flags.StringVar(&query.Text, "text", "", "literal text in a request or reply")
+		flags.StringVar(&query.Model, "model", "", "exact model identifier")
+		addTextFlag(flags, &query, "literal text in a request or reply (repeatable)")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
+	case "notes":
+		date("from", &opts.From)
+		date("until", &opts.Until)
+		flags.Func("limit", "latest 1-500 notes (default all)", func(s string) error {
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 1 || n > 500 {
+				return errors.New("use note limit 1-500")
+			}
+			noteLimit = n
+			return nil
+		})
+	case "delete-note":
+		flags.StringVar(&noteID, "id", "", "note ID (required)")
 	case "mcp":
 		flags.BoolVar(&annotations, "annotations", false, "enable label and trend tools")
 	case "report":
+		flags.StringVar(&opts.Source, "source", "", "restrict to one source")
 		date("from", &opts.From)
 		date("until", &opts.Until)
 		date("compare-from", &opts.CompareFrom)
@@ -176,11 +194,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		}
 		return json.NewEncoder(out).Encode(packet)
 	case "notes":
-		items, err := db.Notes(opts.Project)
+		items, err := db.NotesFiltered(opts.Project, opts.From, opts.Until, noteLimit)
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(out).Encode(items)
+	case "delete-note":
+		return db.DeleteNote(opts.Project, noteID)
 	case "delete":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")

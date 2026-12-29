@@ -59,7 +59,7 @@ func bound(t time.Time) string {
 	return t.Format(time.RFC3339Nano)
 }
 
-func tokenLabel(t *tokens) string {
+func tokenLabel(t *Tokens) string {
 	if t == nil {
 		return "not recorded"
 	}
@@ -80,7 +80,16 @@ func writeWindow(w io.Writer, label string, period *window) {
 	for _, origin := range slices.Sorted(maps.Keys(period.TimeOrigins)) {
 		fmt.Fprintf(w, "- Event times (%s): %d\n", md(origin), period.TimeOrigins[origin])
 	}
-	fmt.Fprintf(w, "- Assistant turns: %d\n- Measured: %s\n- Estimated: %s\n- Unknown usage: %s\n\n", u.Turns, tokenLabel(u.Measured), tokenLabel(u.Estimated), quantity(u.UnknownTurns, "turn"))
+	fmt.Fprintf(w, "- Assistant turns: %d\n- Measured: %s\n- Estimated: %s\n- Unknown usage: %s\n", u.Turns, tokenLabel(u.Measured), tokenLabel(u.Estimated), quantity(u.UnknownTurns, "turn"))
+	for _, src := range slices.Sorted(maps.Keys(period.Sources)) {
+		s := period.Sources[src]
+		fmt.Fprintf(w, "- Source (%s): %s, %s, %s, %s\n", md(src), quantity(s.Sessions, "session"), quantity(s.Requests, "request"), quantity(s.Replies, "reply"), quantity(s.Usage.Turns, "assistant turn"))
+	}
+	for _, model := range slices.Sorted(maps.Keys(period.Models)) {
+		mu := period.Models[model]
+		fmt.Fprintf(w, "- Model (%s): %s, measured %s, estimated %s, unknown %s\n", md(model), quantity(mu.Turns, "turn"), tokenLabel(mu.Measured), tokenLabel(mu.Estimated), quantity(mu.UnknownTurns, "turn"))
+	}
+	fmt.Fprintln(w)
 }
 
 func (r *Report) markdown(out io.Writer) error {

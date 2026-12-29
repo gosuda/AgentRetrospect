@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,9 +27,10 @@ type NoteInput struct {
 
 type Note struct {
 	NoteInput
-	ID     string          `json:"id"`
-	At     time.Time       `json:"recorded_at"`
-	Legacy json.RawMessage `json:"legacy,omitempty"`
+	ID              string          `json:"id"`
+	At              time.Time       `json:"recorded_at"`
+	MissingEvidence []EventRef      `json:"missing_evidence,omitempty"`
+	Legacy          json.RawMessage `json:"legacy,omitempty"`
 }
 
 // SaveNote appends a note only if every reference resolves in this project.
@@ -64,9 +66,50 @@ func (s Store) SaveNote(project string, input NoteInput) (Note, error) {
 
 // Notes keeps the original key order and exposes prior findings without rewriting them.
 func (s Store) Notes(project string) ([]Note, error) {
-	out := []Note{}
+	return s.NotesFiltered(project, time.Time{}, time.Time{}, 0)
+}
+
+// NotesFiltered checks each cited EventRef against live records in the same read
+// snapshot and reports references whose session was later deleted in MissingEvidence.
+// A positive limit (1-500) scans backward from the window's upper bound and stops
+// as soon as limit matching notes are collected; limit 0 returns all matches.
+func (s Store) NotesFiltered(project string, from, until time.Time, limit int) ([]Note, error) {
+	if !action.ValidID(project) {
+		return nil, errors.New("invalid project")
+	}
+	if limit < 0 || limit > 500 {
+		return nil, errors.New("use note limit 1-500")
+	}
+	if !from.IsZero() && !until.IsZero() && !from.Before(until) {
+		return nil, errors.New("use increasing dates")
+	}
+	out := make([]Note, 0, limit)
 	err := s.view(func(db *pebble.DB) error {
-		return scan(db, []string{"finding", project}, func(_, v []byte) error {
+		span := bounds("finding", project)
+		if !from.IsZero() && from.UTC().Year() >= 0 && from.UTC().Year() <= 9999 {
+			span.LowerBound = bounds("finding", project, stamp(from)).LowerBound
+		}
+		if !until.IsZero() && until.UTC().Year() >= 0 && until.UTC().Year() <= 9999 {
+			span.UpperBound = bounds("finding", project, stamp(until)).LowerBound
+		}
+		it, err := db.NewIter(span)
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		valid := false
+		step := it.Next
+		if limit > 0 {
+			valid = it.Last()
+			step = it.Prev
+		} else {
+			valid = it.First()
+		}
+		for ; valid; valid = step() {
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
 			var row struct {
 				Note
 				Observation string `json:"observation"`
@@ -74,15 +117,71 @@ func (s Store) Notes(project string) ([]Note, error) {
 			if err := json.Unmarshal(v, &row); err != nil {
 				return err
 			}
+			if !from.IsZero() && row.At.Before(from) || !until.IsZero() && !row.At.Before(until) {
+				continue
+			}
 			if row.Observation != "" {
 				row.Text = row.Observation
 				row.Legacy = append(json.RawMessage(nil), v...)
 			}
+			row.MissingEvidence = nil
+			for _, ref := range row.Evidence {
+				var ev record
+				ok, err := get(db, key("event", project, ref.Source, ref.Session, ref.ID), &ev)
+				if err != nil {
+					return err
+				}
+				if !ok || ev.Turn != ref.Turn || ev.Type == action.UsageOnly {
+					row.MissingEvidence = append(row.MissingEvidence, ref)
+				}
+			}
 			out = append(out, row.Note)
-			return nil
-		})
+			if limit > 0 && len(out) == limit {
+				break
+			}
+		}
+		return it.Error()
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	if limit > 0 {
+		slices.Reverse(out)
+	}
+	return out, nil
+}
+
+// DeleteNote removes a single note by ID without clearing other project notes.
+func (s Store) DeleteNote(project, id string) error {
+	if !action.ValidID(project) || !action.ValidID(id) {
+		return errors.New("provide a valid project and note ID")
+	}
+	return s.update(func(b *pebble.Batch) error {
+		var targets [][]byte
+		if err := scan(b, []string{"finding", project}, func(k, v []byte) error {
+			var row struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(v, &row); err != nil {
+				return err
+			}
+			if row.ID == id {
+				targets = append(targets, append([]byte(nil), k...))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(targets) == 0 {
+			return errors.New("unknown note ID")
+		}
+		for _, k := range targets {
+			if err := b.Delete(k, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // ClearNotes removes project notes alongside any findings or decisions from earlier releases.

@@ -91,17 +91,17 @@ The default MCP server exposes seven read/note tools scoped to that single proje
 
 | Tool | Purpose |
 | --- | --- |
-| `overview` | Count sessions, requests, replies, and usage records, plus total `measured_tokens` and `estimated_tokens` by source. |
+| `overview` | Count sessions, requests, replies, assistant/unknown turns, and usage records, plus `measured_tokens` and `estimated_tokens` by source and model. |
 | `list_sessions` | Page through sessions active in a date window. |
-| `search` | Match case-insensitive literal text, fetch turn-neighborhood `context`, or browse one session. |
+| `search` | Match one or more case-insensitive literal substrings (`text` / `terms`), filter by `role` or `model`, fetch turn-neighborhood `context`, or browse one session. |
 | `read_turns` | Read unabridged sanitized messages for 1-50 `turn_ids` in a session. |
 | `sample` | Draw a uniform random sample of user requests without replacement. |
-| `notes` | Read saved project observations and experiments with their cited message references. |
+| `notes` | Read saved project observations (`from`, `until`, `limit`), flagging any deleted references in `missing_evidence`. |
 | `save_note` | Append an observation citing 1-50 verified messages in this project. |
 
 Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`), and `until` (exclusive UTC `YYYY-MM-DD`). Paged tools return `next_offset`; pass it back as `offset` (page size 1-50, default 10; concurrent imports can shift offsets). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
 
-`overview` sums `measured_tokens` and `estimated_tokens` across the same records counted in `usage_records`: an absent kind returns `null`, while a recorded zero returns `0`. Delayed usage events count at their own timestamp in `overview`, whereas CLI `report` attaches turn usage to the turn's first assistant reply (or first usage event when no reply exists).
+`overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
 Copy [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) into your host's skills folder for project evidence and decision retrospectives, or [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting.
 
@@ -113,7 +113,7 @@ Call MCP `search` with `{"text":"lockfile","context":true,"session_id":"setup","
 retrospect context --project sample --text lockfile --session setup --role assistant
 ```
 
-`context` counts all matching turns (`matched_turns`) and returns the latest six exchanges by default (`limit` 1-50, newest first; `offset` is not used). Each example includes `previous_reply`, `request`, `earlier_matching_reply` (when an earlier reply in the same turn matched), `last_reply`, and `next_request` within the selected session and date window. Setting `role` (`user` or `assistant`) restricts which speaker triggers a match while still returning both sides of the turn.
+`context` counts all matching turns (`matched_turns`) and returns the latest six exchanges by default (`limit` 1-50, newest first; `offset` is not used). Repeat `--text` (or pass `terms` in MCP `search`) to require up to 16 substrings in the same matched message. Each example includes `previous_reply`, `request`, `earlier_matching_reply` (when an earlier reply in the same turn matched), `last_reply`, and `next_request` within the selected session and date window. Setting `role` (`user` or `assistant`) or `model` restricts which message triggers a match while still returning both sides of the turn.
 
 Omit `context` for chronological message excerpts, or pass `source` and `session_id` without `text` to read a session timeline. When a project mixes languages (such as Korean prompts with English code identifiers and replies), have your agent issue two or three focused literal searches across both languages (`"v1 fallback"` and `"폴백"`, or `"commit"` and `"커밋"`) and read the full exchange before concluding: `"commit"` matches `"do not commit"` as readily as `"commit"`.
 
@@ -135,7 +135,7 @@ Record an observation or agreed experiment with `save_note`, supplying 1-50 dist
 }
 ```
 
-`save_note` verifies that every reference resolves to a visible message in the active project before committing. Read saved entries from MCP `notes` or `retrospect notes --project sample`.
+`save_note` verifies that every reference resolves to a visible message in the active project before committing. Read saved entries from MCP `notes` or `retrospect notes --project sample` (`--from`, `--until`, `--limit`); if a cited session is later deleted, unresolved references appear in `missing_evidence`.
 
 ---
 
@@ -172,7 +172,7 @@ retrospect show --project app --source claude --session SESSION_ID
 retrospect show --project app --source claude --session SESSION_ID --turn TURN_ID
 ```
 
-`explore` returns `items` and, when more matches exist, `next_offset` (pass it back as `--offset`; `--limit` is 1-50, default 10). Narrow results with `--source`, `--session`, `--role user|assistant`, case-insensitive `--text`, and UTC `--from` (inclusive) / `--until` (exclusive).
+`explore` returns `items` and, when more matches exist, `next_offset` (pass it back as `--offset`; `--limit` is 1-50, default 10). Narrow results with `--source`, `--session`, `--role user|assistant`, `--model`, repeatable case-insensitive `--text`, and UTC `--from` (inclusive) / `--until` (exclusive).
 
 ### Try the sample
 
@@ -212,10 +212,10 @@ retrospect trends --project sample --interval week --label topic=tooling
 
 ```sh
 retrospect report --project sample --format json
-retrospect report --project sample --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
+retrospect report --project sample --source codex --from 2026-01-08 --until 2026-01-15 --compare-from 2026-01-01 --compare-until 2026-01-08
 ```
 
-`report` renders Markdown (default) or JSON summarizing distinct `(source, session_id)` pairs, user requests, assistant replies, timestamp provenance (`time_origins`), and turn-level `measured`, `estimated`, and `unknown_turns` token totals across one window or two comparison windows.
+`report` renders Markdown (default) or JSON summarizing distinct `(source, session_id)` pairs, user requests, assistant replies, timestamp provenance (`time_origins`), turn-level `measured`, `estimated`, and `unknown_turns` token totals, and per-`source` and per-`model` breakdowns across one window or two comparison windows.
 
 ---
 
@@ -286,11 +286,12 @@ Data lives in Pebble under `RETROSPECT_HOME` (default: `AgentRetrospect` inside 
 retrospect exclude app
 retrospect include app
 retrospect delete --project app --source omp --session SESSION_ID
+retrospect delete-note --project app --id NOTE_ID
 retrospect clear-notes --project app
 retrospect clear-annotations --project app
 ```
 
-`exclude` blocks future imports matching the project ID or workspace before or after mapping while leaving existing data readable. `delete` removes a session's events, labels, and derived search index and leaves a zero-event marker so `watch` will not re-import it (existing notes may still cite deleted `EventRef`s). **`clear-notes` deletes all saved notes, earlier findings, and legacy decisions** for the project without touching request labels; `clear-annotations` deletes only request labels. Logical deletion does not shred original agent log files, backups, or uncompacted SSTables.
+`exclude` blocks future imports matching the project ID or workspace before or after mapping while leaving existing data readable. `delete` removes a session's events, labels, and derived search index and leaves a zero-event marker so `watch` will not re-import it (existing notes flag deleted `EventRef`s in `missing_evidence`). `delete-note` removes one note by ID; **`clear-notes` deletes all saved notes, earlier findings, and legacy decisions** for the project without touching request labels; `clear-annotations` deletes only request labels. Logical deletion does not shred original agent log files, backups, or uncompacted SSTables.
 
 ---
 
