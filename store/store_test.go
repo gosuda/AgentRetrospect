@@ -94,7 +94,7 @@ func TestJSONKVPrivacyAndDeletion(t *testing.T) {
 	}
 }
 
-func TestLegacyRecordsRemainReadableWithoutRevivingWithdrawnPlans(t *testing.T) {
+func TestLegacyFindingsRemainReadableAndClearable(t *testing.T) {
 	dir := t.TempDir()
 	s, err := store.Open(dir)
 	if err != nil {
@@ -105,10 +105,9 @@ func TestLegacyRecordsRemainReadableWithoutRevivingWithdrawnPlans(t *testing.T) 
 		t.Fatal(err)
 	}
 	for key, value := range map[string]string{
-		`["review","p","1"]`:      `{"pattern_id":"a","action":"try","plan":"old"}`,
-		`["review","p","2"]`:      `{"pattern_id":"a","action":"stop"}`,
-		`["review","p","3"]`:      `{"pattern_id":"b","action":"keep","plan":"active","reason":"private"}`,
+		`["review","p","1"]`:      `{"pattern_id":"a","action":"keep","plan":"old"}`,
 		`["finding","p","1","f"]`: `{"id":"f","observation":"one-off","pattern_id":"a","hypothesis":"uncertain"}`,
+		`["finding","q","1","g"]`: `{"id":"g","observation":"keep-other-project"}`,
 	} {
 		if err := db.Set([]byte(key), []byte(value), pebble.Sync); err != nil {
 			t.Fatal(err)
@@ -117,20 +116,29 @@ func TestLegacyRecordsRemainReadableWithoutRevivingWithdrawnPlans(t *testing.T) 
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	plans, err := s.Brief("p")
-	if err != nil || len(plans) != 1 || plans[0].Plan != "active" {
-		t.Fatal(plans, err)
-	}
-	data, err := json.Marshal(plans)
-	if err != nil || bytes.Contains(data, []byte("private")) {
-		t.Fatal(string(data), err)
-	}
-	history, err := s.History("p")
-	if err != nil || len(history) != 3 || !bytes.Contains(history[2], []byte("private")) {
-		t.Fatal(history, err)
-	}
 	notes, err := s.Notes("p")
 	if err != nil || len(notes) != 1 || notes[0].Text != "one-off" || !bytes.Contains(notes[0].Legacy, []byte("uncertain")) {
 		t.Fatal(notes, err)
+	}
+	if err := s.ClearNotes(""); err == nil {
+		t.Fatal("accepted empty project")
+	}
+	if err := s.ClearNotes("p"); err != nil {
+		t.Fatal(err)
+	}
+	if notes, err = s.Notes("p"); err != nil || len(notes) != 0 {
+		t.Fatal(notes, err)
+	}
+	if other, err := s.Notes("q"); err != nil || len(other) != 1 {
+		t.Fatal(other, err)
+	}
+	db, err = pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, closer, err := db.Get([]byte(`["review","p","1"]`)); err == nil {
+		closer.Close()
+		t.Fatal("retained legacy review record after ClearNotes")
 	}
 }

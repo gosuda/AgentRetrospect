@@ -44,10 +44,8 @@ const help = `retrospect: explore local conversation history with your agent
                       [--compare-from DATE --compare-until DATE]
   context --project ID --text TEXT [--source NAME] [--session ID] [--role user|assistant]
           [--limit 6] [--from DATE --until DATE]
-  brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
-  history --project ID                list saved review decisions as JSON
-  clear-reviews --project ID          erase notes, prior findings and decisions, not labels
+  clear-notes --project ID            erase notes, prior findings and legacy decisions, not labels
   clear-annotations --project ID      erase only this project's request labels
   delete --project ID --source NAME --session ID
 
@@ -121,7 +119,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "mcp", "notes", "report", "context", "history", "brief", "show", "clear-reviews", "clear-annotations", "delete":
+	case "mcp", "notes", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
 		return projectCommand(ctx, db, command, args, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
@@ -190,20 +188,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		return db.Delete(opts.Project, source, session)
 	case "clear-annotations":
 		return db.ClearAnnotations(opts.Project)
-	case "clear-reviews":
-		return db.ClearReviews(opts.Project)
-	case "brief":
-		plans, err := db.Brief(opts.Project)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(plans)
-	case "history":
-		history, err := db.History(opts.Project)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(history)
+	case "clear-notes":
+		return db.ClearNotes(opts.Project)
 	case "show":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")

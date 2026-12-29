@@ -84,3 +84,19 @@ func (s Store) Notes(project string) ([]Note, error) {
 	})
 	return out, err
 }
+
+// ClearNotes removes project notes alongside any findings or decisions from earlier releases.
+func (s Store) ClearNotes(project string) error {
+	if !action.ValidID(project) {
+		return errors.New("invalid project")
+	}
+	return s.update(func(b *pebble.Batch) error {
+		for _, prefix := range []string{"finding", "review"} {
+			span := bounds(prefix, project)
+			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
