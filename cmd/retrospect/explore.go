@@ -33,6 +33,8 @@ type browse struct {
 type searchQuery struct {
 	browse
 	Text    string `json:"text,omitempty"`
+	Words   bool   `json:"words,omitempty" jsonschema:"Match all ASCII words in text in any order in one field"`
+	Pending bool   `json:"missing_search_text,omitempty" jsonschema:"List messages without search text for incremental indexing; omit text and context"`
 	Role    string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
 	Context bool   `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
 }
@@ -60,10 +62,10 @@ func (p page) size() (int, error) {
 }
 
 func (q scope) walk(db store.Store, project string, visit func(action.Event) error) error {
-	return q.walkText(db, project, "", false, visit)
+	return (searchQuery{browse: browse{scope: q}}).walkText(db, project, nil, visit)
 }
 
-func (q scope) walkText(db store.Store, project, text string, context bool, visit func(action.Event) error) error {
+func (q searchQuery) walkText(db store.Store, project string, match *textMatch, visit func(action.Event) error) error {
 	o, err := q.options(project)
 	if err != nil {
 		return err
@@ -71,12 +73,20 @@ func (q scope) walkText(db store.Store, project, text string, context bool, visi
 	if !o.Until.IsZero() && !o.From.Before(o.Until) {
 		return errors.New("use increasing dates")
 	}
-	err = db.ScanCandidates(project, o.From, o.Until, text, context, func(e action.Event) error {
+	emit := func(e action.Event) error {
 		if q.Source != "" && e.Source != q.Source {
 			return nil
 		}
 		return visit(e)
-	})
+	}
+	switch {
+	case q.Pending:
+		err = db.ScanPending(project, o.From, o.Until, emit)
+	case q.Words:
+		err = db.ScanWords(project, o.From, o.Until, match.words, q.Context, emit)
+	default:
+		err = db.ScanCandidates(project, o.From, o.Until, q.Text, q.Context, emit)
+	}
 	if errors.Is(err, store.ErrNoEvents) {
 		return nil
 	}
@@ -94,6 +104,8 @@ func exploreCommand(db store.Store, args []string, out, diagnostics io.Writer) e
 	q.page.flags(f)
 	f.StringVar(&q.Session, "session", "", "session ID")
 	f.StringVar(&q.Text, "text", "", "case-insensitive literal text")
+	f.BoolVar(&q.Words, "words", false, "require all ASCII words in --text in any order")
+	f.BoolVar(&q.Pending, "missing-search-text", false, "list messages still missing search text")
 	f.StringVar(&q.Role, "role", "", "user or assistant (default both)")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -136,15 +148,50 @@ func previewAt(e action.Event, start int) action.Event {
 	return e
 }
 
-// An English-only hit has no corresponding byte offset in the original.
-func matchLocation(match *regexp.Regexp, e action.Event) []int {
-	if loc := match.FindStringIndex(e.Content); loc != nil {
-		return loc
+type textMatch struct {
+	literal *regexp.Regexp
+	words   store.WordQuery
+}
+
+func (q searchQuery) matcher() (*textMatch, error) {
+	if q.Pending && (q.Words || q.Text != "" || q.Context) {
+		return nil, errors.New("list missing search text without text, words or context")
 	}
-	if e.SearchText != "" && match.MatchString(e.SearchText) {
-		return []int{0}
+	if q.Words {
+		words, err := store.ParseWords(q.Text)
+		if err != nil {
+			return nil, err
+		}
+		return &textMatch{words: words}, nil
 	}
-	return nil
+	if q.Text == "" {
+		return nil, nil
+	}
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
+	if err != nil {
+		return nil, errors.New("invalid search text")
+	}
+	return &textMatch{literal: re}, nil
+}
+
+func (m *textMatch) index(text string) int {
+	if m.literal == nil {
+		return m.words.Index(text)
+	}
+	if loc := m.literal.FindStringIndex(text); loc != nil {
+		return loc[0]
+	}
+	return -1
+}
+
+func (m *textMatch) start(e action.Event) int {
+	if offset := m.index(e.Content); offset >= 0 {
+		return offset
+	}
+	if e.SearchText != "" && m.index(e.SearchText) >= 0 {
+		return 0
+	}
+	return -1
 }
 
 func (q searchQuery) messages(db store.Store, project string, turns []string) (results, error) {
@@ -156,26 +203,22 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
 		return out, errors.New("use role user or assistant")
 	}
-	var match *regexp.Regexp
-	if q.Text != "" {
-		match, err = regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
-		if err != nil {
-			return out, errors.New("invalid search text")
-		}
+	match, err := q.matcher()
+	if err != nil {
+		return out, err
 	}
 	skip := q.Offset
-	err = q.walkText(db, project, q.Text, false, func(e action.Event) error {
+	err = q.walkText(db, project, match, func(e action.Event) error {
 		if e.Type == action.UsageOnly || q.Session != "" && q.Session != e.Session ||
 			q.Role != "" && e.Type != q.Role+"_message" || len(turns) > 0 && !slices.Contains(turns, e.Turn) {
 			return nil
 		}
 		start := 0
 		if match != nil {
-			loc := matchLocation(match, e)
-			if loc == nil {
+			start = match.start(e)
+			if start < 0 {
 				return nil
 			}
-			start = loc[0]
 		}
 		for {
 			var rest string
@@ -249,9 +292,10 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
 		return nil, errors.New("use role user or assistant")
 	}
-	match, err := regexp.Compile("(?i)" + regexp.QuoteMeta(q.Text))
+	q.Context = true
+	match, err := q.matcher()
 	if err != nil {
-		return nil, errors.New("invalid search text")
+		return nil, err
 	}
 	// Keep only the current turn per session and the most recent matches.
 	type cursor struct {
@@ -263,7 +307,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	sessions := make(map[[2]string]*cursor)
 	recent := make([]*exchange, 0, limit)
 	count := 0
-	err = q.walkText(db, project, q.Text, true, func(e action.Event) error {
+	err = q.walkText(db, project, match, func(e action.Event) error {
 		if e.Type == action.UsageOnly || q.Session != "" && e.Session != q.Session {
 			return nil
 		}
@@ -281,12 +325,12 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 			}
 			*c = cursor{turn: e.Turn, current: &exchange{Previous: c.current.Reply}}
 		}
-		var loc []int
+		start := -1
 		if q.Role == "" || e.Type == q.Role+"_message" {
-			loc = matchLocation(match, e)
+			start = match.start(e)
 		}
-		if loc != nil {
-			e = previewAt(e, loc[0])
+		if start >= 0 {
+			e = previewAt(e, start)
 		} else {
 			e = action.Preview(e)
 		}
@@ -296,10 +340,10 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 			if c.replyMatched && c.current.Match == nil {
 				c.current.Match = c.current.Reply
 			}
-			c.replyMatched = loc != nil
+			c.replyMatched = start >= 0
 			c.current.Reply = &e
 		}
-		if loc != nil && !c.matched {
+		if start >= 0 && !c.matched {
 			c.matched = true
 			if len(recent) < limit {
 				recent = append(recent, c.current)
@@ -406,11 +450,11 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		})
 		return out, err
 	})
-	register(s, "search", "Search case-insensitive literal text or browse a source and session_id. Set context=true with text for recent exchanges (no offset). Role filters matches, not surrounding messages.", func(q searchQuery) (any, error) {
+	register(s, "search", "Search original content and English hints by literal text or unordered words. Set context=true for recent exchanges (no offset). Browse a source and session_id, or request missing_search_text for backfill.", func(q searchQuery) (any, error) {
 		if q.Context {
 			return q.exchanges(db, project)
 		}
-		if strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
+		if !q.Pending && strings.TrimSpace(q.Text) == "" && (q.Source == "" || q.Session == "") {
 			return nil, errors.New("supply text or source and session_id")
 		}
 		return q.messages(db, project, nil)

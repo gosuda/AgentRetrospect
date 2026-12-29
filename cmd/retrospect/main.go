@@ -28,7 +28,7 @@ const help = `retrospect: explore local conversation history with your agent
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
-  explore --project ID [--text TEXT] [--role user|assistant] [--source NAME]
+  explore --project ID [--text TEXT [--words] | --missing-search-text] [--role user|assistant] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID [--annotations]     serve project tools on stdio
   notes --project ID                  read notes and prior findings
@@ -42,7 +42,7 @@ const help = `retrospect: explore local conversation history with your agent
   collect                             same flags as import; quiet, fail-open
   report --project ID [--from DATE --until DATE] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
-  context --project ID --text TEXT [--source NAME] [--session ID] [--role user|assistant]
+  context --project ID --text TEXT [--words] [--source NAME] [--session ID] [--role user|assistant]
           [--limit 6] [--from DATE --until DATE]
   brief --project ID                  active plans to share with another agent
   show --project ID --source NAME --session ID [--turn ID]
@@ -152,6 +152,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&query.Session, "session", "", "session ID")
 		flags.StringVar(&query.Role, "role", "", "match user or assistant messages (default both)")
 		flags.StringVar(&query.Text, "text", "", "literal text in a request or reply")
+		flags.BoolVar(&query.Words, "words", false, "require all ASCII words in --text in any order")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
 	case "mcp":
 		flags.BoolVar(&annotations, "annotations", false, "enable label and trend tools")

@@ -27,6 +27,28 @@ func loadSearchText(db pebble.Reader, e *action.Event) error {
 	return err
 }
 
+func saveHint(b *pebble.Batch, index *indexWriter, e action.Event, k []byte, text string) (bool, error) {
+	text = strings.TrimSpace(text)
+	if e.Type == action.UsageOnly || text == "" || len(text) > 1024 {
+		return false, errors.New("search_text requires a visible message and 1-1024 bytes")
+	}
+	dest := searchTextKey(e)
+	var existing string
+	if found, err := get(b, dest, &existing); err != nil || found {
+		return false, err
+	}
+	text = action.Redact(text)
+	if err := put(b, dest, text); err != nil {
+		return false, err
+	}
+	if index != nil {
+		if err := index.addText(b, k, text); err != nil {
+			return false, err
+		}
+	}
+	return true, put(b, key("has-search-text", e.Project), true)
+}
+
 // SaveSearchText backfills existing messages without changing their event IDs,
 // replay equality or original text. Retrying a batch leaves prior hints intact.
 func (s Store) SaveSearchText(project string, items []SearchText) (int, error) {
@@ -41,10 +63,6 @@ func (s Store) SaveSearchText(project string, items []SearchText) (int, error) {
 		}
 		for _, item := range items {
 			ref := item.Ref
-			text := strings.TrimSpace(item.Text)
-			if text == "" || len(text) > 1024 {
-				return errors.New("search_text must be 1-1024 bytes")
-			}
 			k := key("event", project, ref.Source, ref.Session, ref.ID)
 			var row record
 			ok, err := get(b, k, &row)
@@ -54,33 +72,18 @@ func (s Store) SaveSearchText(project string, items []SearchText) (int, error) {
 			if !ok || row.Turn != ref.Turn || row.Type == action.UsageOnly {
 				return errors.New("search text requires a visible message in this project")
 			}
-			dest := searchTextKey(row.Event)
-			var existing string
-			if found, err := get(b, dest, &existing); err != nil {
-				return err
-			} else if found {
-				continue
-			}
-			text = action.Redact(text)
-			if err := put(b, dest, text); err != nil {
+			saved, err := saveHint(b, index, row.Event, k, item.Text)
+			if err != nil {
 				return err
 			}
-			if index != nil {
-				if err := index.addText(b, k, text); err != nil {
-					return err
-				}
-			}
-			added++
-		}
-		if added == 0 {
-			return nil
-		}
-		if index != nil {
-			if err := index.finish(b); err != nil {
-				return err
+			if saved {
+				added++
 			}
 		}
-		return put(b, key("has-search-text", project), true)
+		if added > 0 && index != nil {
+			return index.finish(b)
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, err

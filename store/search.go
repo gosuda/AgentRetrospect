@@ -93,7 +93,7 @@ func (w *indexWriter) addText(b *pebble.Batch, ref []byte, text string) error {
 		w.page = make(map[int][]byte)
 	}
 	offset := w.count % pageDocs
-	trigrams(text, func(g int) bool {
+	set := func(g int) bool {
 		p := w.page[g]
 		if p == nil {
 			p = make([]byte, pageDocs/8)
@@ -101,7 +101,9 @@ func (w *indexWriter) addText(b *pebble.Batch, ref []byte, text string) error {
 		}
 		p[offset/8] |= 1 << (offset % 8)
 		return true
-	})
+	}
+	trigrams(text, set)
+	wordsIn(text, func(_ int, w string) bool { return set(wordBucket(w)) })
 	w.count++
 	if w.count%pageDocs == 0 {
 		return w.flushPage(b)
@@ -137,13 +139,15 @@ func (w *indexWriter) finish(b *pebble.Batch) error {
 	if err := w.flushPage(b); err != nil {
 		return err
 	}
-	return put(b, key(searchVersion, w.project, "count"), w.count)
+	return put(b, key(searchVersion, w.project, "count-with-words"), w.count)
 }
 
 // Only projects that have used indexed search pay its write cost.
 func openIndex(r pebble.Reader, project string) (*indexWriter, error) {
 	w := &indexWriter{project: project}
-	ok, err := get(r, key(searchVersion, project, "count"), &w.count)
+	// A trigram-only index lacks this marker. Rebuild under the same
+	// prefix so upgrades also remove old postings and document references.
+	ok, err := get(r, key(searchVersion, project, "count-with-words"), &w.count)
 	if !ok || err != nil {
 		return nil, err
 	}
@@ -274,6 +278,10 @@ func (s Store) ScanCandidates(project string, from, until time.Time, text string
 		return s.scanWithText(project, from, until, visit)
 	}
 
+	return s.scanPostings(project, from, until, grams, context, visit)
+}
+
+func (s Store) scanPostings(project string, from, until time.Time, grams []int, context bool, visit func(action.Event) error) error {
 	var missing, broad bool
 	read := func(db *pebble.DB) error {
 		index, err := openIndex(db, project)

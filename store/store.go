@@ -132,9 +132,8 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 				counts.Skipped++
 				continue
 			}
-			if e.SearchText != "" {
-				return errors.New("search_text is derived; use save_search_text after import")
-			}
+			hint := e.SearchText
+			e.SearchText = ""
 			if err := e.Prepare(source, target); err != nil {
 				return fmt.Errorf("item %d: %w", i+1, err)
 			}
@@ -164,6 +163,25 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			if err != nil {
 				return err
 			}
+			if !found || hint != "" {
+				if e.Project != indexProject {
+					if index != nil {
+						if err := index.finish(b); err != nil {
+							return err
+						}
+					}
+					indexProject = e.Project
+					index, err = openIndex(b, e.Project)
+					if err != nil {
+						return err
+					}
+				}
+				if hint != "" {
+					if _, err := saveHint(b, index, e, id, hint); err != nil {
+						return fmt.Errorf("item %d: %w", i+1, err)
+					}
+				}
+			}
 			if found {
 				// Timestamp-free Cursor snapshots have a new mtime after every append.
 				if e.FileTime {
@@ -185,18 +203,6 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			}
 			if err := put(b, id, row); err != nil {
 				return err
-			}
-			if e.Project != indexProject {
-				if index != nil {
-					if err := index.finish(b); err != nil {
-						return err
-					}
-				}
-				indexProject = e.Project
-				index, err = openIndex(b, e.Project)
-				if err != nil {
-					return err
-				}
 			}
 			if index != nil {
 				if err := index.add(b, row, id); err != nil {

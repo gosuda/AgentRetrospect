@@ -124,6 +124,42 @@ func TestEnglishSearchTextLifecycle(t *testing.T) {
 	check("cache", 0)
 }
 
+func TestWordsAfterIndexAndBroadFallback(t *testing.T) {
+	s, rows := searchFixture(t, 100)
+	if _, err := s.Import("demo", "", rows); err != nil {
+		t.Fatal(err)
+	}
+	check := func(text string, want int) {
+		t.Helper()
+		q, err := ParseWords(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		err = s.ScanWords("app", time.Time{}, time.Time{}, q, false, func(e action.Event) error {
+			if q.Index(e.Content) >= 0 || q.Index(e.SearchText) >= 0 {
+				count++
+			}
+			return nil
+		})
+		if err != nil || count != want {
+			t.Fatalf("%q: %d matches, want %d: %v", text, count, want, err)
+		}
+	}
+	check("ci fix", 0)
+	for i := range rows {
+		rows[i].SearchText = "request fix CI failure"
+	}
+	if _, err := s.Import("demo", "", rows); err != nil {
+		t.Fatal(err)
+	}
+	check("ci fix", 100)
+	check("FIX request fix CI", 100)
+	check("requesting", 0)
+	check("ordinary CI", 0)
+	check("ordinary request", 100)
+}
+
 func BenchmarkLiteralSearch(b *testing.B) {
 	s, items := searchFixture(b, 20000)
 	const text = "rare.lockfile"

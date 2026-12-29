@@ -93,19 +93,26 @@ For example, your agent can use the surrounding turns to:
 
 ### Search across languages
 
-Ask your host agent to index a session in English using the retrospective skill. The agent reads the original messages and calls `save_search_text`, for example:
+The [retrospective skill](skill/agent-retrospect/SKILL.md) asks the host to describe each message in compact English: action, object and any constraints. For “테스트만 하고 커밋하지 마”, a host can store `request run test only do not commit`. Search returns the original `content` and this separate `search_text`.
 
-```json
-{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"search_text":"Is this cache necessary?"}]}
+```sh
+retrospect context --project app --words --text "commit test"
+retrospect explore --project app --missing-search-text
 ```
 
-Now `context --text cache` can find “이 캐시가 꼭 필요한가요?” even though the message contains no English. CLI and MCP search check both fields and return the original `content` alongside the derived `search_text`. Imports do not call a model. Messages without English text remain searchable in the original language.
+MCP `search` accepts `{"words":true,"text":"commit test","context":true}`. Word mode requires all 1–16 distinct ASCII terms in any order in **one field**. Punctuation separates words. Matching ignores case, not word endings. Omit `words` for literal phrases, substrings and Korean. Check the original before drawing conclusions: a match for `commit` is not approval to commit.
 
-Each batch adds up to 50 hints (1,024 bytes each). Existing hints are skipped; an invalid reference rejects the batch. Deleting a session removes its hints. Treat hints as search aids, not quotations.
+JSONL producers can supply `search_text` on user and assistant events, including an exact replay. Native collectors never call a model. For existing messages, use `search` with `missing_search_text: true` and submit the returned references to `save_search_text`:
+
+```json
+{"items":[{"ref":{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"u1"},"search_text":"request run test only do not commit"}]}
+```
+
+Read the first missing page again after saving. Each batch adds up to 50 hints (1,024 bytes each). Existing hints are skipped; an invalid reference rejects the batch. Deleting a session removes its hints.
 
 ### Search on large projects
 
-The first literal search of three or more Unicode characters builds a local trigram index from the project's sanitized messages. This first lookup takes longer and holds the database lock. Later imports update the index automatically. Deleting a session drops the project's index; the next eligible search rebuilds it from the remaining records.
+The first word search or literal search of three or more Unicode characters builds local word and trigram postings from sanitized messages and hints. This first lookup takes longer and holds the database lock. Older trigram-only indexes rebuild once. Later imports update the index automatically. Deleting a session drops the project's index; the next eligible search rebuilds it from the remaining records.
 
 `explore --text`, `context --text` and MCP `search` use the same index. Each result is checked against the message text, so punctuation, case-insensitive matching and Korean text work as before. Short or very common terms use an ordered scan. For faster lookups, include a distinctive phrase or identifier.
 

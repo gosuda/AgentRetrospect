@@ -69,6 +69,39 @@ func TestSparseSearchMatchesTimeline(t *testing.T) {
 	}
 }
 
+func TestSearchTextAtImport(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	invoke(t, "", "enable", "demo")
+	const rows = `{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"one","event_id":"a","timestamp":"2026-01-01T00:00:00Z","type":"user_message","content":"이 변경을 적용","search_text":"request apply API.v2 change password=privateSample"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"one","event_id":"b","timestamp":"2026-01-01T00:01:00Z","type":"assistant_message","content":"적용했습니다"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s","turn_id":"two","event_id":"c","timestamp":"2026-01-01T00:02:00Z","type":"user_message","content":"API","search_text":"question change history"}`
+	invoke(t, rows, "import", "--source", "demo")
+	search := func(query string) string {
+		return invoke(t, "", "explore", "--project", "app", "--words", "--text", query)
+	}
+	if got := search("change API api"); !strings.Contains(got, "이 변경") || strings.Contains(got, "privateSample") || strings.Contains(got, `"event_id":"c"`) {
+		t.Fatal(got)
+	}
+	if got := search("appl"); !strings.Contains(got, `"items":[]`) {
+		t.Fatal(got)
+	}
+	if got := invoke(t, "", "context", "--project", "app", "--words", "--text", "v2 apply"); !strings.Contains(got, "적용했습니다") || !strings.Contains(got, `"matched_turns":1`) {
+		t.Fatal(got)
+	}
+	pending := func() string { return invoke(t, "", "explore", "--project", "app", "--missing-search-text") }
+	if got := pending(); !strings.Contains(got, `"event_id":"b"`) || strings.Contains(got, `"event_id":"a"`) {
+		t.Fatal(got)
+	}
+	replay := strings.Replace(rows, `"content":"적용했습니다"`, `"content":"적용했습니다","search_text":"report apply complete"`, 1)
+	invoke(t, strings.Replace(replay, "apply API.v2", "overwrite", 1), "import", "--source", "demo")
+	if !strings.Contains(pending(), `"items":[]`) || !strings.Contains(search("complete report"), "적용했습니다") || !strings.Contains(search("API apply"), "이 변경") {
+		t.Fatal("replay lost or overwrote a hint")
+	}
+	if raw := invoke(t, "", "show", "--project", "app", "--source", "demo", "--session", "s"); strings.Contains(raw, "search_text") {
+		t.Fatal(raw)
+	}
+}
+
 func TestMCPProjectEvidence(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("RETROSPECT_HOME", dir)
@@ -153,6 +186,10 @@ func TestMCPProjectEvidence(t *testing.T) {
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
 	reader := connect("long", false)
+	reject("search", map[string]any{"words": true, "text": "한글"})
+	reject("search", map[string]any{"words": true, "text": "---"})
+	reject("search", map[string]any{"words": true, "text": "a b c d e f g h i j k l m n o p q"})
+	reject("search", map[string]any{"missing_search_text": true, "text": "apply"})
 	hint := map[string]any{"items": []store.SearchText{{Ref: store.EventRef{Source: "demo", Session: "s", Turn: "t", ID: "reply"}, Text: "Apply API.V2 migration password=privateSample"}}}
 	reject("save_search_text", hint)
 	if got := call(reader, "save_search_text", hint); !strings.Contains(got, `"added":1`) {
@@ -165,6 +202,12 @@ func TestMCPProjectEvidence(t *testing.T) {
 		t.Fatal(got)
 	}
 	if got := call(reader, "save_search_text", hint); !strings.Contains(got, `"skipped":1`) {
+		t.Fatal(got)
+	}
+	if got := call(reader, "search", map[string]any{"missing_search_text": true}); strings.Contains(got, `"event_id":"reply"`) || !strings.Contains(got, `"event_id":"follow"`) {
+		t.Fatal(got)
+	}
+	if got := call(reader, "search", map[string]any{"words": true, "text": "migration apply", "context": true}); !strings.Contains(got, `"matched_turns":1`) || !strings.Contains(got, `"event_id":"follow"`) {
 		t.Fatal(got)
 	}
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"estimate","timestamp":"2026-02-02T01:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":7}}
