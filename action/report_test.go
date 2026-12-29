@@ -128,3 +128,56 @@ func TestWriterFailureIsReturned(t *testing.T) {
 		}
 	}
 }
+
+func TestDelayedUsageDoesNotInflateLaterWindowAndPreservesSourceModelDenominators(t *testing.T) {
+	req := message(-1, "codex", "s1", "t1", User, "check")
+	req.TimeOrigin = "native"
+	rep := message(-1, "codex", "s1", "t1", Assistant, "done")
+	rep.TimeOrigin = "native"
+	rep.Model = "gpt-5"
+	delayed := message(1, "codex", "s1", "t1", UsageOnly, "")
+	delayed.TimeOrigin = "native"
+	delayed.Usage = &Usage{Kind: "measured", Tokens: 120}
+
+	curReply := message(2, "claude", "s2", "t2", Assistant, "ok")
+	curReply.Model = "<unsafe>[m](javascript:bad)"
+	curUnknown := message(3, "codex", "s3", "t3", Assistant, "no usage")
+
+	r := analyze(t, []Event{req, rep, delayed, curReply, curUnknown}, ReportOptions{
+		Project:      "app",
+		From:         day,
+		Until:        day.Add(6 * time.Hour),
+		CompareFrom:  day.Add(-2 * time.Hour),
+		CompareUntil: day,
+	})
+	if r.Comparison.Sessions != 1 || r.Comparison.TimeOrigins["native"] != 3 ||
+		r.Comparison.Usage.Turns != 1 || r.Comparison.Models["gpt-5"].Measured == nil ||
+		r.Comparison.Models["gpt-5"].Measured.Tokens != 120 {
+		t.Fatalf("comparison lost turn-attributed usage/origins: %+v", r.Comparison)
+	}
+	// Delayed UsageOnly for t1 must not create a codex session in s1 during Current.
+	if r.Current.Sessions != 2 || r.Current.Sources["codex"].Sessions != 1 || r.Current.Sources["claude"].Sessions != 1 {
+		t.Fatalf("delayed usage inflated current sessions: %+v", r.Current)
+	}
+	if r.Current.Usage.Turns != 2 || r.Current.Usage.UnknownTurns != 2 ||
+		r.Current.Models["unknown"].UnknownTurns != 1 ||
+		r.Current.Models["<unsafe>[m](javascript:bad)"].UnknownTurns != 1 {
+		t.Fatalf("model denominators mismatch: %+v", r.Current)
+	}
+	filtered := analyze(t, []Event{req, rep, delayed, curReply, curUnknown}, ReportOptions{
+		Project: "app",
+		Source:  "claude",
+		From:    day,
+		Until:   day.Add(6 * time.Hour),
+	})
+	if filtered.Current.Sessions != 1 || filtered.Current.Replies != 1 || len(filtered.Current.Sources) != 1 {
+		t.Fatalf("source filter failed: %+v", filtered.Current)
+	}
+	var buf bytes.Buffer
+	if err := filtered.Write(&buf, "markdown"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "<unsafe>") || strings.Contains(buf.String(), "[m](") {
+		t.Fatalf("unescaped model markdown: %s", buf.String())
+	}
+}

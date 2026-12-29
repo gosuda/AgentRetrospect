@@ -168,6 +168,8 @@ func TestMCPProjectEvidence(t *testing.T) {
 		}
 	}
 	reject("search", map[string]any{"context": true, "text": "pnpm", "offset": 1})
+	reject("search", map[string]any{"text": "   ", "source": "demo", "session_id": "setup"})
+	reject("search", map[string]any{"text": "   ", "terms": []string{"pnpm"}})
 	if got := call(reader, "search", map[string]any{"text": "API.V2", "context": true, "role": "user"}); !strings.Contains(got, `"matched_turns":0`) {
 		t.Fatal(got)
 	}
@@ -251,5 +253,42 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 	if call(b, "notes", nil) != "[]" {
 		t.Fatal("retained notes")
+	}
+
+	// Verify multi-term intersection, model filter, overview denominators, and delete-note/missing_evidence.
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2026-03-01T00:00:00Z","type":"user_message","content":"Check v1 fallback for external webhook"}
+{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"a1","timestamp":"2026-03-01T00:01:00Z","type":"assistant_message","content":"Verified v1 fallback and webhook path","model":"claude-opus","usage":{"kind":"measured","tokens":42}}
+{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"u2","timestamp":"2026-03-02T00:00:00Z","type":"user_message","content":"Check v1 fallback internally"}
+{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"a2","timestamp":"2026-03-02T00:01:00Z","type":"assistant_message","content":"Internal v1 fallback ok","model":"gpt-5"}`, "import", "--source", "demo")
+	sc := connect("strict", false)
+	if got := invoke(t, "", "explore", "--project", "strict", "--text", "v1 fallback", "--text", "webhook", "--model", "claude-opus"); !strings.Contains(got, `"event_id":"a1"`) || strings.Contains(got, `"event_id":"u1"`) || strings.Contains(got, `"event_id":"a2"`) {
+		t.Fatal(got)
+	}
+	if got := call(sc, "search", map[string]any{"terms": []string{"webhook", "v1 fallback"}, "context": true, "model": "claude-opus"}); !strings.Contains(got, `"matched_turns":1`) || !strings.Contains(got, `"event_id":"u1"`) {
+		t.Fatal(got)
+	}
+	if ov := call(sc, "overview", nil); !strings.Contains(ov, `"assistant_turns":2`) || !strings.Contains(ov, `"unknown_turns":1`) || !strings.Contains(ov, `"claude-opus"`) || !strings.Contains(ov, `"gpt-5"`) {
+		t.Fatal(ov)
+	}
+	if rep := invoke(t, "", "report", "--project", "strict", "--source", "demo", "--format", "json"); !strings.Contains(rep, `"claude-opus"`) || !strings.Contains(rep, `"gpt-5"`) {
+		t.Fatal(rep)
+	}
+	var n1, n2 store.Note
+	if json.Unmarshal([]byte(call(sc, "save_note", map[string]any{"text": "n1", "evidence": []store.EventRef{{Source: "demo", Session: "s1", Turn: "t1", ID: "a1"}, {Source: "demo", Session: "s2", Turn: "t2", ID: "a2"}}})), &n1) != nil {
+		t.Fatal("save n1")
+	}
+	if json.Unmarshal([]byte(call(sc, "save_note", map[string]any{"text": "n2", "evidence": []store.EventRef{{Source: "demo", Session: "s1", Turn: "t1", ID: "a1"}}})), &n2) != nil {
+		t.Fatal("save n2")
+	}
+	invoke(t, "", "delete", "--project", "strict", "--source", "demo", "--session", "s2")
+	if ns := call(sc, "notes", nil); !strings.Contains(ns, `"missing_evidence":[{"source":"demo","session_id":"s2"`) {
+		t.Fatal(ns)
+	}
+	if lim := call(sc, "notes", map[string]any{"limit": 1}); !strings.Contains(lim, n2.ID) || strings.Contains(lim, n1.ID) {
+		t.Fatal(lim)
+	}
+	invoke(t, "", "delete-note", "--project", "strict", "--id", n1.ID)
+	if after := invoke(t, "", "notes", "--project", "strict"); strings.Contains(after, n1.ID) || !strings.Contains(after, n2.ID) {
+		t.Fatal(after)
 	}
 }
