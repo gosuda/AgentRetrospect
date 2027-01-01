@@ -412,8 +412,8 @@ func visitCandidates(db *pebble.DB, project string, ids []int, from, until time.
 }
 
 // Seek within a single session rather than scanning unrelated project events.
-// Include the whole turn, its preceding reply and the following request,
-// including any intervening standalone replies.
+// Include the whole turn, its preceding request and reply, and the following
+// request, including any intervening standalone replies.
 func (s candidateSet) addNeighbors(hit *candidate) error {
 	it, err := s.db.NewIter(bounds(searchVersion, hit.Project, "s", hit.Source, hit.Session))
 	if err != nil {
@@ -428,17 +428,27 @@ func (s candidateSet) addNeighbors(hit *candidate) error {
 		return s.load(ref)
 	}
 	pivot := neighborKey(hit.record)
-	throughRequest := hit.Type == action.User
+	inTurn := hit.Type != action.User
 	for ok := it.SeekLT(pivot); ok; ok = it.Prev() {
 		r, err := load()
 		if err != nil {
 			return err
 		}
-		if r == nil || throughRequest || r.Turn != hit.Turn || r.covered {
+		if r == nil {
 			break
 		}
-		r.covered = true
-		throughRequest = r.Type == action.User
+		if inTurn && r.Turn == hit.Turn {
+			if r.covered {
+				break
+			}
+			r.covered = true
+			inTurn = r.Type != action.User
+			continue
+		}
+		inTurn = false
+		if r.Type == action.User {
+			break
+		}
 	}
 	if err := it.Error(); err != nil {
 		return err

@@ -33,7 +33,7 @@ Before deleting a compatibility path, pull the exchange where it was discussed:
 retrospect context --project app --text "v1 fallback"
 ```
 
-Instead of isolated keyword hits, `context` returns the turn neighborhood (`previous_reply`, `request`, `last_reply`, and `next_request`) so you see how the developer reacted to the agent's proposal:
+Instead of isolated keyword hits, `context` returns the turn neighborhood (`prior_request`, `previous_reply`, `request`, `last_reply`, and `next_request`) so you see both what prompted an earlier reply and how the developer reacted:
 
 ```json
 {
@@ -134,7 +134,7 @@ Call MCP `search` with `{"text":"lockfile","context":true,"session_id":"setup","
 retrospect context --project sample --text lockfile --session setup --role assistant
 ```
 
-`context` counts all matching turns (`matched_turns`) and returns the latest six exchanges by default (`limit` 1-50, newest first; `offset` is not used). Repeat `--text` (or pass `terms` in MCP `search`) to require up to 16 substrings in the same matched message. Each example includes `previous_reply`, `request`, `earlier_matching_reply` (when an earlier reply in the same turn matched), `last_reply`, and `next_request` within the selected session and date window. Setting `role` (`user` or `assistant`) or `model` restricts which message triggers a match while still returning both sides of the turn.
+`context` counts all matching turns (`matched_turns`) and returns the latest six exchanges by default (`limit` 1-50, newest first; `offset` is not used). Repeat `--text` (or pass `terms` in MCP `search`) to require up to 16 substrings in the same matched message. Each example includes `prior_request` (the most recent preceding user request in the window), `previous_reply`, `request`, `earlier_matching_reply` (when an earlier reply in the same turn matched), `last_reply`, and `next_request` within the selected session and date window. Setting `role` (`user` or `assistant`) or `model` restricts which message triggers a match while still returning both sides of the turn.
 
 Omit `context` for chronological message excerpts, or pass `source` and `session_id` without `text` to read a session timeline. When a project mixes languages (such as Korean prompts with English code identifiers and replies), have your agent issue two or three focused literal searches across both languages (`"v1 fallback"` and `"폴백"`, or `"commit"` and `"커밋"`) and read the full exchange before concluding: `"commit"` matches `"do not commit"` as readily as `"commit"`.
 

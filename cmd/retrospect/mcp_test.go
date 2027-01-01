@@ -35,11 +35,65 @@ func TestContextIncludesStandaloneRepliesBetweenRequests(t *testing.T) {
 		t.Fatal(got)
 	}
 	last, solo, first := result.Examples[0], result.Examples[1], result.Examples[2]
-	if solo.Request != nil || solo.Previous == nil || solo.Previous.ID != "a1" ||
+	if first.PriorRequest != nil ||
+		solo.PriorRequest == nil || solo.PriorRequest.ID != "u1" ||
+		solo.Request != nil || solo.Previous == nil || solo.Previous.ID != "a1" ||
 		solo.Match == nil || solo.Match.ID != "a2" || solo.Reply == nil || solo.Reply.ID != "a3" ||
 		solo.Next == nil || solo.Next.ID != "u2" || first.Next == nil || first.Next.ID != "u2" ||
+		last.PriorRequest == nil || last.PriorRequest.ID != "u1" ||
 		last.Previous == nil || last.Previous.ID != "a3" {
 		t.Fatal(got)
+	}
+}
+
+func TestContextPriorRequestEquivalenceAcrossTurnShapes(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	invoke(t, "", "enable", "demo")
+	// Covers:
+	// - multi-reply prior turn (t1: u1 -> a1_1, a1_2) followed by correction turn (t2: u2 -> a2)
+	// - user-only turn with no reply (t3: u3) followed by t4 (u4 -> a4)
+	// - --from boundary cutting between u1 (day 1) and a1_1 (day 2)
+	const rows = `{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2026-01-01T23:59:00Z","type":"user_message","content":"simplify auth module"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"a1_1","timestamp":"2026-01-02T00:00:10Z","type":"assistant_message","content":"drafted RetryPolicy wrapper"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"a1_2","timestamp":"2026-01-02T00:00:20Z","type":"assistant_message","content":"go test passed"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t2","event_id":"u2","timestamp":"2026-01-02T00:01:00Z","type":"user_message","content":"drop wrapper and keep idempotency marker-alpha"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t2","event_id":"a2","timestamp":"2026-01-02T00:01:10Z","type":"assistant_message","content":"removed wrapper"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s2","turn_id":"t3","event_id":"u3","timestamp":"2026-01-02T01:00:00Z","type":"user_message","content":"initial unanswered prompt"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s2","turn_id":"t4","event_id":"u4","timestamp":"2026-01-02T01:01:00Z","type":"user_message","content":"follow-up marker-alpha"}
+{"schema_version":1,"source":"demo","project_id":"app","session_id":"s2","turn_id":"t4","event_id":"a4","timestamp":"2026-01-02T01:01:10Z","type":"assistant_message","content":"handled"}`
+	invoke(t, rows, "import", "--source", "demo")
+
+	for _, extra := range [][]string{
+		nil,
+		{"--from", "2026-01-02"},
+	} {
+		scanArgs := append([]string{"context", "--project", "app", "--text", "ma"}, extra...)
+		idxArgs := append([]string{"context", "--project", "app", "--text", "marker-alpha"}, extra...)
+		want := invoke(t, "", scanArgs...)
+		got := invoke(t, "", idxArgs...)
+		if got != want {
+			t.Fatalf("extra=%v\nindexed: %s\nscan:    %s", extra, got, want)
+		}
+		var parsed struct {
+			Count    int        `json:"matched_turns"`
+			Examples []exchange `json:"examples"`
+		}
+		if err := json.Unmarshal([]byte(got), &parsed); err != nil || parsed.Count != 2 || len(parsed.Examples) != 2 {
+			t.Fatalf("unexpected result: %s (%v)", got, err)
+		}
+		s2, s1 := parsed.Examples[0], parsed.Examples[1]
+		if s2.PriorRequest == nil || s2.PriorRequest.ID != "u3" || s2.Previous != nil {
+			t.Fatalf("user-only prior turn mismatch: %+v", s2)
+		}
+		if len(extra) == 0 {
+			if s1.PriorRequest == nil || s1.PriorRequest.ID != "u1" || s1.Previous == nil || s1.Previous.ID != "a1_2" {
+				t.Fatalf("multi-reply prior turn mismatch: %+v", s1)
+			}
+		} else {
+			if s1.PriorRequest != nil || s1.Previous == nil || s1.Previous.ID != "a1_2" {
+				t.Fatalf("window boundary prior turn mismatch: %+v", s1)
+			}
+		}
 	}
 }
 
