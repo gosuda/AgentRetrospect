@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gosuda/AgentRetrospect/action"
+	"github.com/gosuda/AgentRetrospect/insight"
 	"github.com/gosuda/AgentRetrospect/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -52,10 +55,6 @@ func TestContextIncludesStandaloneRepliesBetweenRequests(t *testing.T) {
 func TestContextPriorRequestEquivalenceAcrossTurnShapes(t *testing.T) {
 	t.Setenv("RETROSPECT_HOME", t.TempDir())
 	invoke(t, "", "enable", "demo")
-	// Covers:
-	// - multi-reply prior turn (t1: u1 -> a1_1, a1_2) followed by correction turn (t2: u2 -> a2)
-	// - user-only turn with no reply (t3: u3) followed by t4 (u4 -> a4)
-	// - --from boundary cutting between u1 (day 1) and a1_1 (day 2)
 	const rows = `{"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2026-01-01T23:59:00Z","type":"user_message","content":"simplify auth module"}
 {"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"a1_1","timestamp":"2026-01-02T00:00:10Z","type":"assistant_message","content":"drafted RetryPolicy wrapper"}
 {"schema_version":1,"source":"demo","project_id":"app","session_id":"s1","turn_id":"t1","event_id":"a1_2","timestamp":"2026-01-02T00:00:20Z","type":"assistant_message","content":"go test passed"}
@@ -127,19 +126,26 @@ func TestSparseSearchMatchesTimeline(t *testing.T) {
 	}
 }
 
-func TestMCPProjectEvidence(t *testing.T) {
+func TestMCPProjectEvidenceAndDefaultInsights(t *testing.T) {
 	dir := t.TempDir()
+	vaultDir := filepath.Join(t.TempDir(), "insights")
 	t.Setenv("RETROSPECT_HOME", dir)
 	invoke(t, "", "enable", "demo")
 	invoke(t, "", "import", "--source", "demo", "../../examples/demo.jsonl")
+	invoke(t, "", "insight", "init", "--user", "gosunuts", "--dir", vaultDir)
+
 	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	v, err := insight.Open(vaultDir, db.DatabasePath())
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := t.Context()
-	connect := func(project string, annotations bool) *mcp.ClientSession {
+	connect := func(project string) *mcp.ClientSession {
 		a, b := mcp.NewInMemoryTransports()
-		ss, err := server(db, project, annotations).Connect(ctx, a, nil)
+		ss, err := server(db, project, "gosunuts", v).Connect(ctx, a, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -159,7 +165,34 @@ func TestMCPProjectEvidence(t *testing.T) {
 		}
 		return r.Content[0].(*mcp.TextContent).Text
 	}
-	a := connect("sample", true)
+	a := connect("sample")
+
+	// Verify exact unified 10-tool MCP surface with zero legacy note/annotation tools.
+	tools, err := a.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolNames []string
+	for _, tool := range tools.Tools {
+		toolNames = append(toolNames, tool.Name)
+	}
+	slices.Sort(toolNames)
+	wantTools := []string{
+		"check_insights",
+		"list_promotion_candidates",
+		"list_sessions",
+		"mount_insights",
+		"overview",
+		"propose_insight",
+		"read_turns",
+		"sample",
+		"search",
+		"search_insights",
+	}
+	if !slices.Equal(toolNames, wantTools) {
+		t.Fatalf("unexpected MCP tools: got %v, want %v", toolNames, wantTools)
+	}
+
 	prompt, err := a.GetPrompt(ctx, &mcp.GetPromptParams{
 		Name:      "assess_pr",
 		Arguments: map[string]string{"url": "https://github.com/example/repo/pull/7/"},
@@ -169,8 +202,8 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 	for _, msg := range prompt.Messages {
 		text, ok := msg.Content.(*mcp.TextContent)
-		if !ok || msg.Role != "user" || strings.Contains(text.Text, "pnpm") {
-			t.Fatal("assessment exposed project history or issued non-user instructions")
+		if !ok || msg.Role != "user" || strings.Contains(text.Text, "pnpm") || !strings.Contains(text.Text, "mount_insights") {
+			t.Fatal("assessment prompt invalid or exposed project history")
 		}
 	}
 	for _, url := range []string{
@@ -183,36 +216,14 @@ func TestMCPProjectEvidence(t *testing.T) {
 			t.Fatalf("accepted invalid assessment URL %q", url)
 		}
 	}
-	reject := func(tool string, args map[string]any) {
+	reject := func(c *mcp.ClientSession, tool string, args map[string]any) {
 		t.Helper()
-		r, err := a.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+		r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 		if err != nil || !r.IsError {
 			t.Fatal(tool, err, r)
 		}
 	}
-	reject("notes", map[string]any{"terms": []string{" "}})
-	reject("notes", map[string]any{"terms": strings.Fields("a b c d e f g h i j k l m n o p q")})
-	labels := map[string][]string{"task": {"setup"}, "topic": {"dependencies", "tooling"}, "intent": {"correction"}}
-	first := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
-	batch := map[string]any{"items": []store.Annotation{{Ref: first, Labels: labels}}}
-	call(a, "annotate", batch)
-	add := map[string]any{"items": []store.Annotation{{Ref: first, Labels: store.Labels{"topic": {"tooling", "build"}}}}}
-	call(a, "annotate", add)
-	call(a, "annotate", add)
-	reject("annotate", map[string]any{"items": []store.Annotation{{Ref: first, Clear: true, Labels: store.Labels{}}}})
-	reject("annotate", map[string]any{"items": []store.Annotation{
-		{Ref: store.EventRef{Source: "demo", Session: "lint", Turn: "t2", ID: "u2"}, Labels: labels},
-		{Ref: first, Labels: store.Labels{"topic": strings.Fields("a b c d e f g h i j k l m n")}},
-	}})
-	if got := call(a, "annotations", nil); !strings.Contains(got, `"correction"`) || !strings.Contains(got, `"dependencies"`) || strings.Count(got, `"build"`) != 1 || strings.Count(got, `"tooling"`) != 1 {
-		t.Fatal(got)
-	}
-	if got := call(a, "trends", map[string]any{"labels": map[string][]string{"topic": {"tooling"}}, "interval": "week"}); !strings.Contains(got, `"2026-W01":{"demo":{"requests":1,"classified":1,"matched":1`) || !strings.Contains(got, `"2026-W02":{"demo":{"requests":1,"classified":0,"matched":0`) {
-		t.Fatal(got)
-	}
-	if got := call(a, "annotations", map[string]any{"unclassified": true}); !strings.Contains(got, `"u2"`) || strings.Contains(got, `"u1"`) {
-		t.Fatal(got)
-	}
+
 	if got := call(a, "overview", map[string]any{"until": "2026-01-10"}); !strings.Contains(got, `"requests":1`) || !strings.Contains(got, `"measured_tokens":203`) || !strings.Contains(got, `"estimated_tokens":null`) {
 		t.Fatal(got)
 	}
@@ -231,15 +242,15 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if got := call(a, "sample", map[string]any{"from": "2026-01-10"}); !strings.Contains(got, "u2") || strings.Contains(got, "a2") {
 		t.Fatal(got)
 	}
+
 	long := strings.Repeat("한", 900)
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"e","timestamp":"2026-02-01T00:00:00Z","type":"user_message","content":"`+long+`"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"reply","timestamp":"2026-02-01T00:01:00Z","type":"assistant_message","content":"`+long+` api.v2 적용"}`, "import", "--source", "demo")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"next","event_id":"follow","timestamp":"2026-02-02T00:00:00Z","type":"user_message","content":"Keep the public API"}`, "import", "--source", "demo")
-	reader := connect("long", false)
+	reader := connect("long")
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"estimate","timestamp":"2026-02-02T01:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":7}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"more","timestamp":"2026-02-02T02:00:00Z","type":"usage","usage":{"kind":"estimated","tokens":8}}
 {"schema_version":1,"source":"demo","project_id":"long","session_id":"s","turn_id":"t","event_id":"zero","timestamp":"2026-02-02T03:00:00Z","type":"usage","usage":{"kind":"measured","tokens":0}}`, "import", "--source", "demo")
-	// Delayed usage events for turn "t" (first reply on 2026-02-01) attach to 2026-02-01 in both overview and report.
 	if got := call(reader, "overview", map[string]any{"until": "2026-02-02"}); !strings.Contains(got, `"measured_tokens":0`) || !strings.Contains(got, `"estimated_tokens":15`) || !strings.Contains(got, `"usage_records":3`) || !strings.Contains(got, `"unknown_turns":0`) {
 		t.Fatal(got)
 	}
@@ -254,9 +265,9 @@ func TestMCPProjectEvidence(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	reject("search", map[string]any{"context": true, "text": "pnpm", "offset": 1})
-	reject("search", map[string]any{"text": "   ", "source": "demo", "session_id": "setup"})
-	reject("search", map[string]any{"text": "   ", "terms": []string{"pnpm"}})
+	reject(a, "search", map[string]any{"context": true, "text": "pnpm", "offset": 1})
+	reject(a, "search", map[string]any{"text": "   ", "source": "demo", "session_id": "setup"})
+	reject(a, "search", map[string]any{"text": "   ", "terms": []string{"pnpm"}})
 	if got := call(reader, "search", map[string]any{"text": "API.V2", "context": true, "role": "user"}); !strings.Contains(got, `"matched_turns":0`) {
 		t.Fatal(got)
 	}
@@ -272,7 +283,6 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if !strings.Contains(latest, `"matched_turns":2`) || !strings.Contains(latest, "lint") || strings.Contains(latest, "setup") {
 		t.Fatal(latest)
 	}
-	// A match beyond the opening preview must remain readable in both clients.
 	filtered := invoke(t, "", "explore", "--project", "long", "--role", "assistant", "--text", "API.V2")
 	if !strings.Contains(filtered, "api.v2 적용") || filtered != call(reader, "search", map[string]any{"text": "API.V2", "role": "assistant"})+"\n" {
 		t.Fatal(filtered)
@@ -298,57 +308,47 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if joined["e"] != long || joined["reply"] != long+" api.v2 적용" {
 		t.Fatal("chunk boundary changed message")
 	}
-	ref := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "a1"}
-	b := connect("sample", false)
-	tools, err := b.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
+
+	// Verify propose_insight enforces human provenance, project isolation, redaction, and counterexamples.
+	userEv := insight.Evidence{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
+	replyEv := insight.Evidence{Source: "demo", Session: "lint", Turn: "t2", ID: "a2"}
+	reject(a, "propose_insight", map[string]any{
+		"scope": "project", "id": "empty-ev", "title": "T", "rule": "R", "rejected": "X", "trigger": "W",
+		"evidence": []insight.Evidence{},
+	})
+	reject(a, "propose_insight", map[string]any{
+		"scope": "project", "id": "assistant-only", "title": "T", "rule": "R", "rejected": "X", "trigger": "W",
+		"evidence": []insight.Evidence{replyEv},
+	})
+	proposal := map[string]any{
+		"scope":           "project",
+		"id":              "use-pnpm-lockfile",
+		"title":           "Verify pnpm lockfile",
+		"rule":            "Use pnpm and verify lockfile password=privateSample.",
+		"rejected":        "Running npm or skipping lockfile verification.",
+		"trigger":         "Changing JavaScript dependencies or scripts.",
+		"watch":           []string{"pnpm*"},
+		"evidence":        []insight.Evidence{userEv},
+		"counterexamples": []insight.Evidence{replyEv},
 	}
-	for _, tool := range tools.Tools {
-		if tool.Name == "annotate" || tool.Name == "annotations" || tool.Name == "trends" {
-			t.Fatalf("label tools exposed without opt-in: %s", tool.Name)
-		}
+	// Cross-project MCP server ('long') must reject citations belonging only to 'sample'.
+	reject(reader, "propose_insight", proposal)
+	proposed := call(a, "propose_insight", proposal)
+	if !strings.Contains(proposed, `"staged":true`) {
+		t.Fatal(proposed)
 	}
-	reject("save_note", map[string]any{"text": "no support", "evidence": []store.EventRef{}})
-	reject("save_note", map[string]any{"text": "duplicated", "evidence": []store.EventRef{ref, ref}})
-	note := map[string]any{"text": "Checked lockfile password=privateSample", "evidence": []store.EventRef{ref}}
-	if r, err := reader.CallTool(ctx, &mcp.CallToolParams{Name: "save_note", Arguments: note}); err != nil || !r.IsError {
-		t.Fatal("accepted evidence from another project", err, r)
-	}
-	var saved store.Note
-	result := call(b, "save_note", note)
-	if json.Unmarshal([]byte(result), &saved) != nil || saved.ID == "" || strings.Contains(result, "privateSample") || len(saved.Evidence) != 1 || saved.Evidence[0] != ref {
-		t.Fatal(result)
-	}
-	got := call(a, "notes", nil)
-	if strings.Contains(got, "privateSample") || !strings.Contains(got, "Checked lockfile") || call(reader, "notes", nil) != "[]" ||
-		strings.TrimSpace(invoke(t, "", "notes", "--project", "sample")) != got {
-		t.Fatal(got)
-	}
-	invoke(t, "", "clear-annotations", "--project", "other")
-	if !strings.Contains(call(a, "annotations", nil), `"build"`) {
-		t.Fatal("cross-project label loss")
-	}
-	invoke(t, "", "clear-annotations", "--project", "sample")
-	if got := call(a, "annotations", nil); strings.Contains(got, `"build"`) || !strings.Contains(got, `"u1"`) || call(a, "notes", nil) == "[]" {
-		t.Fatal(got)
-	}
-	call(a, "annotate", batch)
-	invoke(t, "", "clear-notes", "--project", "sample")
-	if !strings.Contains(call(a, "annotations", nil), `"tooling"`) {
-		t.Fatal("clearing notes removed labels")
-	}
-	if call(b, "notes", nil) != "[]" {
-		t.Fatal("retained notes")
+	stagedHits := call(a, "search_insights", map[string]any{"staged": true, "query": "lockfile"})
+	if strings.Contains(stagedHits, "privateSample") || !strings.Contains(stagedHits, `"counterexamples":[`) {
+		t.Fatalf("staged insight missing counterexamples or leaked secret: %s", stagedHits)
 	}
 
-	// Verify multi-term intersection, model filter, overview denominators, and delete-note/missing_evidence.
+	// Verify multi-term intersection, model filter, and overview denominators.
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2026-03-01T00:00:00Z","type":"user_message","content":"Check v1 fallback for external webhook"}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"a1","timestamp":"2026-03-01T00:01:00Z","type":"assistant_message","content":"Verified v1 fallback and webhook path","model":"claude-opus","usage":{"kind":"measured","tokens":42}}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s1","turn_id":"t1","event_id":"u1-late","timestamp":"2026-03-03T00:01:00Z","type":"usage","usage":{"kind":"measured","tokens":8}}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"u2","timestamp":"2026-03-02T00:00:00Z","type":"user_message","content":"Check v1 fallback internally"}
 {"schema_version":1,"source":"demo","project_id":"strict","session_id":"s2","turn_id":"t2","event_id":"a2","timestamp":"2026-03-02T00:01:00Z","type":"assistant_message","content":"Internal v1 fallback ok","model":"gpt-5"}`, "import", "--source", "demo")
-	sc := connect("strict", false)
+	sc := connect("strict")
 	if got := invoke(t, "", "explore", "--project", "strict", "--text", "v1 fallback", "--text", "webhook", "--model", "claude-opus"); !strings.Contains(got, `"event_id":"a1"`) || strings.Contains(got, `"event_id":"u1"`) || strings.Contains(got, `"event_id":"a2"`) {
 		t.Fatal(got)
 	}
@@ -364,78 +364,13 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if rep := invoke(t, "", "report", "--project", "strict", "--source", "demo", "--format", "json"); !strings.Contains(rep, `"tokens":50`) || !strings.Contains(rep, `"claude-opus"`) || !strings.Contains(rep, `"gpt-5"`) || strings.Contains(rep, `"unknown":{`) {
 		t.Fatal(rep)
 	}
-	const choice = `{"text":"Keep external fallback","evidence":[{"source":"demo","session_id":"s1","turn_id":"t1","event_id":"u1"}],"decision":{"topic":"fallback","rationale":"External caller password=privateValue","outcome":"token=privateResult","unverified_refs":["PR #7"],"counterexamples":[{"source":"demo","session_id":"s2","turn_id":"t2","event_id":"u2"}]}}`
-	for _, bad := range []string{
-		choice + choice,
-		strings.Replace(choice, `"s2"`, `"missing"`, 1),
-		strings.Replace(choice, `"PR #7"`, `"token=privateRef"`, 1),
-	} {
-		if run(ctx, []string{"save-note", "--project", "strict"}, strings.NewReader(bad), io.Discard, io.Discard) == nil {
-			t.Fatal("accepted invalid decision")
-		}
-	}
-	if got := call(sc, "notes", nil); got != "[]" {
-		t.Fatal("invalid decision persisted", got)
-	}
-	invoke(t, choice, "save-note", "--project", "strict")
-	var decision map[string]any
-	if err := json.Unmarshal([]byte(strings.Replace(choice, `"fallback"`, `"other"`, 1)), &decision); err != nil {
-		t.Fatal(err)
-	}
-	call(sc, "save_note", decision)
-	if got := invoke(t, "", "notes", "--project", "strict", "--topic", "other"); !strings.Contains(got, `"topic":"other"`) || strings.Contains(got, "private") {
-		t.Fatal(got)
-	}
-	var n1, n2 store.Note
-	if json.Unmarshal([]byte(call(sc, "save_note", map[string]any{"text": "n1", "evidence": []store.EventRef{{Source: "demo", Session: "s1", Turn: "t1", ID: "a1"}, {Source: "demo", Session: "s2", Turn: "t2", ID: "a2"}}})), &n1) != nil {
-		t.Fatal("save n1")
-	}
-	if json.Unmarshal([]byte(call(sc, "save_note", map[string]any{"text": "n2", "evidence": []store.EventRef{{Source: "demo", Session: "s1", Turn: "t1", ID: "a1"}}})), &n2) != nil {
-		t.Fatal("save n2")
-	}
-	invoke(t, "", "delete", "--project", "strict", "--source", "demo", "--session", "s2")
-	gotDecision := call(sc, "notes", map[string]any{"topic": "fallback", "limit": 1})
-	filteredNotes := call(sc, "notes", map[string]any{
-		"text": "FALLBACK", "terms": []string{"external CALLER", "pr #7"}, "topic": "fallback", "limit": 1,
-	})
-	if filteredNotes != gotDecision || strings.TrimSpace(invoke(t, "", "notes", "--project", "strict", "--text", "External caller", "--text", "PR #7", "--topic", "fallback", "--limit", "1")) != gotDecision {
-		t.Fatal("combined note filters lost the cited decision", filteredNotes)
-	}
-	if hits := call(sc, "notes", map[string]any{"terms": []string{"PR #7", "n2"}}); hits != "[]" {
-		t.Fatal("matched terms across different notes", hits)
-	}
-	if hits := call(sc, "notes", map[string]any{"text": "PR #."}); hits != "[]" {
-		t.Fatal("interpreted search text as a pattern", hits)
-	}
-	var choices []store.Note
-	if err := json.Unmarshal([]byte(gotDecision), &choices); err != nil || len(choices) != 1 || choices[0].Decision == nil ||
-		choices[0].Decision.Topic != "fallback" || len(choices[0].MissingEvidence) != 1 || choices[0].MissingEvidence[0].ID != "u2" ||
-		!strings.Contains(gotDecision, `"unverified_refs":["PR #7"]`) || strings.Contains(gotDecision, "private") {
-		t.Fatal(gotDecision, err)
-	}
-	if ns := call(sc, "notes", nil); !strings.Contains(ns, `"missing_evidence":[{"source":"demo","session_id":"s2"`) {
-		t.Fatal(ns)
-	}
-	if lim := call(sc, "notes", map[string]any{"limit": 1}); !strings.Contains(lim, n2.ID) || strings.Contains(lim, n1.ID) {
-		t.Fatal(lim)
-	}
-	if r, err := sc.CallTool(ctx, &mcp.CallToolParams{Name: "notes", Arguments: map[string]any{"limit": 0}}); err != nil || !r.IsError {
-		t.Fatal("accepted explicit 0 limit on MCP notes", err, r)
-	}
-	if run(ctx, []string{"notes", "--project", "strict", "--limit", "0"}, strings.NewReader(""), io.Discard, io.Discard) == nil {
-		t.Fatal("accepted --limit 0 on CLI notes")
-	}
-	invoke(t, "", "delete-note", "--project", "strict", "--id", n1.ID)
-	if after := invoke(t, "", "notes", "--project", "strict"); strings.Contains(after, n1.ID) || !strings.Contains(after, n2.ID) {
-		t.Fatal(after)
-	}
 
 	// Verify --words / words: true across CLI explore, context, and MCP search.
 	invoke(t, `{"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t1","event_id":"u1","timestamp":"2026-03-10T00:00:00Z","type":"user_message","content":"switch pnpm to npm"}
 {"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t1","event_id":"a1","timestamp":"2026-03-10T00:00:10Z","type":"assistant_message","content":"kept pnpm lockfile"}
 {"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t2","event_id":"u2","timestamp":"2026-03-10T00:01:00Z","type":"user_message","content":"API v2 적용하고 폴백을 테스트했습니다"}
 {"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t2","event_id":"a2","timestamp":"2026-03-10T00:01:10Z","type":"assistant_message","content":"단위테스트만 재실행"}`, "import", "--source", "demo")
-	wc := connect("words", false)
+	wc := connect("words")
 	if got := invoke(t, "", "explore", "--project", "words", "--words", "--text", "npm"); !strings.Contains(got, `"event_id":"u1"`) || strings.Contains(got, `"event_id":"a1"`) {
 		t.Fatal(got)
 	}
@@ -455,11 +390,14 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 }
 
-func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
-	t.Setenv("RETROSPECT_HOME", t.TempDir())
+func TestSingleAgentInsightRetrospectiveLifecycle(t *testing.T) {
+	home := t.TempDir()
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+	t.Setenv("RETROSPECT_HOME", home)
 	for _, src := range []string{"claude", "codex", "agy"} {
 		invoke(t, "", "enable", src)
 	}
+	invoke(t, "", "insight", "init", "--user", "gosunuts", "--dir", vaultDir)
 
 	base := time.Now().UTC().Truncate(time.Second)
 	preStart := base.Add(-15 * time.Minute).Format(time.RFC3339Nano)
@@ -472,10 +410,6 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 			src, sess, turn, id, at.UTC().Format(time.RFC3339Nano), typ, content, u)
 	}
 
-	// 1. Import pre-decision sessions across multiple agents:
-	//    - recurring friction (unit tests passed while merge-tree consumer check was skipped)
-	//    - positive practice worth repeating (upfront lockfile + verify-merge check praised by developer)
-	//    - counterexample (docs-only typo fix where lockfile check did not apply, with unknown usage)
 	preClaude := strings.Join([]string{
 		ev("claude", "s-friction-1", "t1", "u1", base.Add(-10*time.Minute), "user_message", "Refactor webhook retry handler", ""),
 		ev("claude", "s-friction-1", "t1", "a1", base.Add(-10*time.Minute+5*time.Second), "assistant_message", "Ran unit tests only; handler ready", `"usage":{"kind":"measured","tokens":120}`),
@@ -500,13 +434,17 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 	invoke(t, preCodex, "import", "--source", "codex", "--format", "jsonl")
 	invoke(t, preAgy, "import", "--source", "agy", "--format", "jsonl")
 
-	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
+	db, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := insight.Open(vaultDir, db.DatabasePath())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
 	a, b := mcp.NewInMemoryTransports()
-	ss, err := server(db, "lifecycle", true).Connect(ctx, a, nil)
+	ss, err := server(db, "lifecycle", "gosunuts", v).Connect(ctx, a, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,11 +482,10 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 		{"from": "2026-06-01T12:00:00.000000002Z", "until": "2026-06-01T12:00:00.000000001Z"},
 	} {
 		reject("overview", bad)
-		reject("notes", bad)
 	}
 
 	if ov := call("overview", map[string]any{"from": preStart}); !strings.Contains(ov, `"unknown_turns":1`) || !strings.Contains(ov, `"claude"`) || !strings.Contains(ov, `"codex"`) || !strings.Contains(ov, `"agy"`) {
-		t.Fatalf("unexpected pre-note overview: %s", ov)
+		t.Fatalf("unexpected pre-insight overview: %s", ov)
 	}
 
 	// Surface both friction and praise with full causal prior_request -> previous_reply -> request chains.
@@ -569,81 +506,76 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 		t.Fatalf("friction exchange missing causal chain: %+v", frictionHit)
 	}
 
-	// 2. Developer declines a prose-linting proposal (zero writes), then approves one verify-merge experiment.
-	if got := call("notes", nil); got != "[]" {
-		t.Fatalf("declined proposal must leave zero notes, got: %s", got)
-	}
-	var saved store.Note
-	saveRaw := call("save_note", map[string]any{
-		"text": "Run verify-merge on code and dependency changes before opening a PR.",
-		"evidence": []store.EventRef{
+	// Stage one verify-merge insight with supporting evidence across 3 sessions and 1 counterexample (docs-only edit).
+	call("propose_insight", map[string]any{
+		"scope":    "project",
+		"id":       "verify-merge-gate",
+		"title":    "Run verify-merge before closing code changes",
+		"rule":     "Run verify-merge on code and dependency changes before opening or closing a PR.",
+		"rejected": "Relying on package-local unit tests alone without checking merge-tree consumers.",
+		"trigger":  "Modifying shared signatures, handlers, or workspace dependencies.",
+		"watch":    []string{"verify* merge*"},
+		"evidence": []insight.Evidence{
 			{Source: "claude", Session: "s-friction-1", Turn: "t2", ID: "u2"},
 			{Source: "codex", Session: "s-friction-2", Turn: "t2", ID: "u2"},
 			{Source: "agy", Session: "s-praise", Turn: "t2", ID: "u2"},
 		},
-		"decision": map[string]any{
-			"topic":     "verify-merge",
-			"rationale": "Catches merge-tree drift missed by branch-only unit tests without burdening prose-only edits.",
-			"counterexamples": []store.EventRef{
-				{Source: "claude", Session: "s-docs", Turn: "t1", ID: "u1"},
-			},
+		"counterexamples": []insight.Evidence{
+			{Source: "claude", Session: "s-docs", Turn: "t1", ID: "u1"},
 		},
 	})
-	if err := json.Unmarshal([]byte(saveRaw), &saved); err != nil || saved.ID == "" || saved.At.IsZero() {
-		t.Fatalf("save_note failed: %s (%v)", saveRaw, err)
+	// Staged candidate stays out of mount_insights until operator accepts via insight review.
+	if mounted := call("mount_insights", nil); !strings.Contains(mounted, `"active_matched":0`) {
+		t.Fatalf("staged candidate leaked into mount_insights: %s", mounted)
 	}
-	savedAt := saved.At.Format(time.RFC3339Nano)
-	afterSaved := saved.At.Add(time.Nanosecond).Format(time.RFC3339Nano)
+	invoke(t, "", "insight", "review", "--user", "gosunuts", "--accept", "verify-merge-gate")
 
-	// 3. Immediate revisit before follow-up work: 0 post-note turns/requests -> insufficient evidence, not improvement.
-	if postOv := call("overview", map[string]any{"from": savedAt}); postOv != "{}" {
-		t.Fatalf("expected empty post-note overview immediately after save_note, got: %s", postOv)
+	var live struct {
+		Items []insight.Card `json:"items"`
 	}
-	if postSearch := call("search", map[string]any{"from": savedAt, "text": "verify*", "words": true, "context": true}); !strings.Contains(postSearch, `"matched_turns":0`) {
-		t.Fatalf("expected 0 post-note search matches, got: %s", postSearch)
+	if err := json.Unmarshal([]byte(call("search_insights", nil)), &live); err != nil || len(live.Items) != 1 || len(live.Items[0].Counterexamples) != 1 {
+		t.Fatalf("expected 1 active insight with 1 counterexample: %+v (%v)", live, err)
 	}
-	if gotNotes := call("notes", map[string]any{"from": savedAt, "topic": "verify-merge"}); !strings.Contains(gotNotes, saved.ID) {
-		t.Fatalf("expected saved note at exact recorded_at lower bound: %s", gotNotes)
-	}
-	if gotAfter := call("notes", map[string]any{"from": afterSaved}); gotAfter != "[]" {
-		t.Fatalf("expected 0 notes after recorded_at+1ns: %s", gotAfter)
-	}
-	if gotBefore := call("notes", map[string]any{"until": savedAt}); gotBefore != "[]" {
-		t.Fatalf("expected 0 notes strictly before recorded_at: %s", gotBefore)
+	appliedAtStr := live.Items[0].AppliedAt
+	appliedAt, err := time.Parse(time.RFC3339Nano, appliedAtStr)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// 4. Import follow-up sessions starting at exact saved.At (testing zero-gap half-open [preStart, saved.At) vs [saved.At, inf)).
+	// 3 distinct sessions on project rule -> eligible promotion candidate to trait.
+	if cands := call("list_promotion_candidates", nil); !strings.Contains(cands, `"suggested_scope":"trait"`) {
+		t.Fatalf("expected promotion candidate after 3 sessions, got: %s", cands)
+	}
+
+	// Immediate check before follow-up work -> insufficient_data, not improvement.
+	if chk0 := call("check_insights", nil); !strings.Contains(chk0, `"verdict":"insufficient_data"`) {
+		t.Fatalf("expected insufficient_data immediately after activation, got: %s", chk0)
+	}
+
+	// Import follow-up sessions starting at exact appliedAt (testing zero-gap half-open [preStart, appliedAt) vs [appliedAt, inf)).
 	postFollowup := strings.Join([]string{
-		ev("claude", "s-post-1", "t1", "u1", saved.At, "user_message", "Add baseline skill installer", ""),
-		ev("claude", "s-post-1", "t1", "a1", saved.At.Add(5*time.Second), "assistant_message", "Ran verify-merge check and go test across packages", `"usage":{"kind":"measured","tokens":140}`),
-		ev("codex", "s-post-2", "t1", "u1", saved.At.Add(time.Minute), "user_message", "Tighten RFC 3339 revisit bounds", ""),
-		ev("codex", "s-post-2", "t1", "a1", saved.At.Add(time.Minute+5*time.Second), "assistant_message", "Verified merge-tree and half-open bounds", `"usage":{"kind":"measured","tokens":100}`),
+		ev("claude", "s-post-1", "t1", "u1", appliedAt, "user_message", "Add baseline skill installer", ""),
+		ev("claude", "s-post-1", "t1", "a1", appliedAt.Add(5*time.Second), "assistant_message", "Ran verify-merge check and go test across packages", `"usage":{"kind":"measured","tokens":140}`),
+		ev("codex", "s-post-2", "t1", "u1", appliedAt.Add(time.Minute), "user_message", "Tighten RFC 3339 revisit bounds", ""),
+		ev("codex", "s-post-2", "t1", "a1", appliedAt.Add(time.Minute+5*time.Second), "assistant_message", "Verified merge-tree and half-open bounds", `"usage":{"kind":"measured","tokens":100}`),
 	}, "\n")
 	invoke(t, strings.Split(postFollowup, "\n")[0]+"\n"+strings.Split(postFollowup, "\n")[1], "import", "--source", "claude", "--format", "jsonl")
 	invoke(t, strings.Split(postFollowup, "\n")[2]+"\n"+strings.Split(postFollowup, "\n")[3], "import", "--source", "codex", "--format", "jsonl")
 
-	// Label pre/post requests (leaving one post request unclassified so classified vs requests denominator is visible).
-	call("annotate", map[string]any{"items": []store.Annotation{
-		{Ref: store.EventRef{Source: "claude", Session: "s-friction-1", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"correction"}}},
-		{Ref: store.EventRef{Source: "codex", Session: "s-friction-2", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"correction"}}},
-		{Ref: store.EventRef{Source: "agy", Session: "s-praise", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"praise"}}},
-		{Ref: store.EventRef{Source: "claude", Session: "s-post-1", Turn: "t1", ID: "u1"}, Labels: store.Labels{"outcome": {"clean"}}},
-	}})
-
-	if preSessions := call("list_sessions", map[string]any{"until": savedAt}); strings.Contains(preSessions, "s-post-1") || !strings.Contains(preSessions, "s-friction-1") {
-		t.Fatalf("until=recorded_at leaked boundary post session: %s", preSessions)
+	if preSessions := call("list_sessions", map[string]any{"until": appliedAtStr}); strings.Contains(preSessions, "s-post-1") || !strings.Contains(preSessions, "s-friction-1") {
+		t.Fatalf("until=applied_at leaked boundary post session: %s", preSessions)
 	}
-	if postSessions := call("list_sessions", map[string]any{"from": savedAt}); !strings.Contains(postSessions, "s-post-1") || !strings.Contains(postSessions, "s-post-2") || strings.Contains(postSessions, "s-praise") {
-		t.Fatalf("from=recorded_at missed exact boundary post session or leaked pre session: %s", postSessions)
+	if postSessions := call("list_sessions", map[string]any{"from": appliedAtStr}); !strings.Contains(postSessions, "s-post-1") || !strings.Contains(postSessions, "s-post-2") || strings.Contains(postSessions, "s-praise") {
+		t.Fatalf("from=applied_at missed exact boundary post session or leaked pre session: %s", postSessions)
 	}
-	if postTrends := call("trends", map[string]any{"from": savedAt, "interval": "all"}); !strings.Contains(postTrends, `"claude":{"requests":1,"classified":1,"matched":1`) || !strings.Contains(postTrends, `"codex":{"requests":1,"classified":0,"matched":1`) {
-		t.Fatalf("unexpected post-note trends denominators: %s", postTrends)
+	if chkHold := call("check_insights", nil); !strings.Contains(chkHold, `"verdict":"holding"`) || !strings.Contains(chkHold, `"post_requests":2`) || !strings.Contains(chkHold, `"post_hits":0`) {
+		t.Fatalf("expected holding verdict across 2 clean post requests, got: %s", chkHold)
 	}
 
 	// CLI report comparison with both UTC RFC3339Nano and non-UTC timezone offset representation.
-	savedKST := saved.At.In(time.FixedZone("KST", 9*3600)).Format(time.RFC3339Nano)
-	repUTC := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", savedAt, "--compare-from", preStart, "--compare-until", savedAt)
-	repKST := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", savedKST, "--compare-from", preStart, "--compare-until", savedKST)
+	appliedKST := appliedAt.In(time.FixedZone("KST", 9*3600)).Format(time.RFC3339Nano)
+	repUTC := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", appliedAtStr, "--compare-from", preStart, "--compare-until", appliedAtStr)
+	repKST := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", appliedKST, "--compare-from", preStart, "--compare-until", appliedKST)
 	if repUTC != repKST {
 		t.Fatalf("timezone normalization mismatch:\nutc=%s\nkst=%s", repUTC, repKST)
 	}
@@ -655,9 +587,9 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 		t.Fatalf("unexpected pre/post cohort counts: %+v (comparison=%+v)", rep.Current, rep.Comparison)
 	}
 
-	// Retire the note via CLI delete-note once codified/obsolete and verify removal.
-	invoke(t, "", "delete-note", "--project", "lifecycle", "--id", saved.ID)
-	if got := call("notes", nil); got != "[]" {
-		t.Fatalf("expected retired note to be deleted, got: %s", got)
+	// Mechanize the rule once codified in CI -> retires from mount_insights while preserving history in search_insights.
+	invoke(t, "", "insight", "mechanize", "--user", "gosunuts", "--ref", "project:lifecycle#verify-merge-gate", "--by", ".github/workflows/go.yml")
+	if mountedAfter := call("mount_insights", nil); !strings.Contains(mountedAfter, `"active_matched":0`) || !strings.Contains(mountedAfter, `"mechanized_excluded":1`) {
+		t.Fatalf("expected mechanized rule to retire from mount_insights, got: %s", mountedAfter)
 	}
 }
