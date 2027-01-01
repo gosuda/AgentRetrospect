@@ -33,7 +33,7 @@ const help = `retrospect: explore local conversation history with your agent
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID [--annotations]     serve project tools on stdio
   save-note --project ID < note.json    append an observation or decision
-  notes --project ID [--topic TOPIC] [--from DATE --until DATE] [--limit N]
+  notes --project ID [--topic TOPIC] [--text TEXT ...] [--from DATE --until DATE] [--limit N]
   delete-note --project ID --id ID    erase one saved note by ID
   annotate --project ID               replace request labels from a JSON batch on stdin
   annotations --project ID [--unclassified] [--offset N --limit N]
@@ -159,6 +159,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
 	case "notes":
 		flags.StringVar(&topic, "topic", "", "exact decision topic")
+		addTextFlag(flags, &query, "literal text in a note or decision (repeatable)")
 		date("from", &opts.From)
 		date("until", &opts.Until)
 		flags.Func("limit", "latest 1-500 notes (default all)", func(s string) error {
@@ -209,7 +210,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		}
 		return json.NewEncoder(out).Encode(item)
 	case "notes":
-		items, err := db.NotesFiltered(opts.Project, topic, opts.From, opts.Until, noteLimit)
+		items, err := db.NotesFiltered(opts.Project, topic, opts.From, opts.Until, noteLimit, query.normalizedTerms()...)
 		if err != nil {
 			return err
 		}

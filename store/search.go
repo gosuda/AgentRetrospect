@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math/bits"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -14,6 +16,25 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/gosuda/AgentRetrospect/action"
 )
+
+// CompileTerms uses the same literal Unicode folding for messages and notes.
+func CompileTerms(terms []string) ([]*regexp.Regexp, error) {
+	if len(terms) > 16 {
+		return nil, errors.New("use at most 16 search terms")
+	}
+	out := make([]*regexp.Regexp, len(terms))
+	for i, term := range terms {
+		if strings.TrimSpace(term) == "" {
+			return nil, errors.New("search terms must not be empty")
+		}
+		re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(term))
+		if err != nil {
+			return nil, errors.New("invalid search text")
+		}
+		out[i] = re
+	}
+	return out, nil
+}
 
 // One bit per visible message per hash bucket. Fixed-size pages bound the
 // posting list rewritten by an append, even for very frequent trigrams.

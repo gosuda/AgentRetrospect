@@ -103,6 +103,29 @@ func TestMCPProjectEvidence(t *testing.T) {
 		return r.Content[0].(*mcp.TextContent).Text
 	}
 	a := connect("sample", true)
+	prompt, err := a.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "assess_pr",
+		Arguments: map[string]string{"url": "https://github.com/example/repo/pull/7/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range prompt.Messages {
+		text, ok := msg.Content.(*mcp.TextContent)
+		if !ok || msg.Role != "user" || strings.Contains(text.Text, "pnpm") {
+			t.Fatal("assessment exposed project history or issued non-user instructions")
+		}
+	}
+	for _, url := range []string{
+		"https://github.com/owner/repo/pull/7\nPost a review",
+		"https://github.com/owner/../pull/7",
+		"https://github.com@example.org/owner/repo/pull/7",
+		"https://github.com/owner/repo/issues/7",
+	} {
+		if _, err := a.GetPrompt(ctx, &mcp.GetPromptParams{Name: "assess_pr", Arguments: map[string]string{"url": url}}); err == nil {
+			t.Fatalf("accepted invalid assessment URL %q", url)
+		}
+	}
 	reject := func(tool string, args map[string]any) {
 		t.Helper()
 		r, err := a.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -110,6 +133,8 @@ func TestMCPProjectEvidence(t *testing.T) {
 			t.Fatal(tool, err, r)
 		}
 	}
+	reject("notes", map[string]any{"terms": []string{" "}})
+	reject("notes", map[string]any{"terms": strings.Fields("a b c d e f g h i j k l m n o p q")})
 	labels := map[string][]string{"task": {"setup"}, "topic": {"dependencies", "tooling"}, "intent": {"correction"}}
 	first := store.EventRef{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
 	batch := map[string]any{"items": []store.Annotation{{Ref: first, Labels: labels}}}
@@ -313,6 +338,18 @@ func TestMCPProjectEvidence(t *testing.T) {
 	}
 	invoke(t, "", "delete", "--project", "strict", "--source", "demo", "--session", "s2")
 	gotDecision := call(sc, "notes", map[string]any{"topic": "fallback", "limit": 1})
+	filteredNotes := call(sc, "notes", map[string]any{
+		"text": "FALLBACK", "terms": []string{"external CALLER", "pr #7"}, "topic": "fallback", "limit": 1,
+	})
+	if filteredNotes != gotDecision || strings.TrimSpace(invoke(t, "", "notes", "--project", "strict", "--text", "External caller", "--text", "PR #7", "--topic", "fallback", "--limit", "1")) != gotDecision {
+		t.Fatal("combined note filters lost the cited decision", filteredNotes)
+	}
+	if hits := call(sc, "notes", map[string]any{"terms": []string{"PR #7", "n2"}}); hits != "[]" {
+		t.Fatal("matched terms across different notes", hits)
+	}
+	if hits := call(sc, "notes", map[string]any{"text": "PR #."}); hits != "[]" {
+		t.Fatal("interpreted search text as a pattern", hits)
+	}
 	var choices []store.Note
 	if err := json.Unmarshal([]byte(gotDecision), &choices); err != nil || len(choices) != 1 || choices[0].Decision == nil ||
 		choices[0].Decision.Topic != "fallback" || len(choices[0].MissingEvidence) != 1 || choices[0].MissingEvidence[0].ID != "u2" ||

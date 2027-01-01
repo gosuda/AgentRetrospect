@@ -30,13 +30,16 @@ type browse struct {
 	page
 	Session string `json:"session_id,omitempty"`
 }
+type textQuery struct {
+	Text  string   `json:"text,omitempty" jsonschema:"Case-insensitive literal substring"`
+	Terms []string `json:"terms,omitempty" jsonschema:"1-16 case-insensitive literal substrings that must all appear in the same result"`
+}
 type searchQuery struct {
 	browse
-	Text    string   `json:"text,omitempty" jsonschema:"Case-insensitive literal substring"`
-	Terms   []string `json:"terms,omitempty" jsonschema:"1-16 case-insensitive literal substrings that must all appear in the matched message"`
-	Model   string   `json:"model,omitempty" jsonschema:"Exact model identifier on the matched message"`
-	Role    string   `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
-	Context bool     `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
+	textQuery
+	Model   string `json:"model,omitempty" jsonschema:"Exact model identifier on the matched message"`
+	Role    string `json:"role,omitempty" jsonschema:"user or assistant; omit for both"`
+	Context bool   `json:"context,omitempty" jsonschema:"Return recent matching turns with adjacent messages instead of paged excerpts"`
 }
 type turnsQuery struct {
 	browse
@@ -89,41 +92,23 @@ func (q searchQuery) walkTerms(db store.Store, project string, terms []string, c
 	return err
 }
 
-func (q searchQuery) normalizedTerms() ([]string, error) {
+func (q textQuery) normalizedTerms() []string {
+	if q.Text == "" && len(q.Terms) <= 1 {
+		return q.Terms
+	}
 	var out []string
 	if q.Text != "" {
-		if strings.TrimSpace(q.Text) == "" {
-			return nil, errors.New("search text must not be blank")
-		}
 		out = append(out, q.Text)
 	}
 	for _, t := range q.Terms {
-		if strings.TrimSpace(t) == "" {
-			return nil, errors.New("search terms must not be empty")
-		}
 		if !slices.Contains(out, t) {
 			out = append(out, t)
+			if len(out) > 16 {
+				break // CompileTerms rejects the query; stop scanning oversized inputs.
+			}
 		}
 	}
-	if len(out) > 16 {
-		return nil, errors.New("use at most 16 search terms")
-	}
-	return out, nil
-}
-
-func compileTerms(terms []string) ([]*regexp.Regexp, error) {
-	if len(terms) == 0 {
-		return nil, nil
-	}
-	out := make([]*regexp.Regexp, len(terms))
-	for i, term := range terms {
-		re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(term))
-		if err != nil {
-			return nil, errors.New("invalid search text")
-		}
-		out[i] = re
-	}
-	return out, nil
+	return out
 }
 
 func matchTerms(matchers []*regexp.Regexp, content string) int {
@@ -216,11 +201,8 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
 		return out, errors.New("use role user or assistant")
 	}
-	terms, err := q.normalizedTerms()
-	if err != nil {
-		return out, err
-	}
-	matchers, err := compileTerms(terms)
+	terms := q.normalizedTerms()
+	matchers, err := store.CompileTerms(terms)
 	if err != nil {
 		return out, err
 	}
@@ -297,10 +279,7 @@ func linkNextRequest(recent []*exchange, request *action.Event) {
 }
 
 func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
-	terms, err := q.normalizedTerms()
-	if err != nil {
-		return nil, err
-	}
+	terms := q.normalizedTerms()
 	if len(terms) == 0 || q.Offset != 0 {
 		return nil, errors.New("context requires text and does not support offset")
 	}
@@ -314,7 +293,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
 		return nil, errors.New("use role user or assistant")
 	}
-	matchers, err := compileTerms(terms)
+	matchers, err := store.CompileTerms(terms)
 	if err != nil {
 		return nil, err
 	}
@@ -504,11 +483,7 @@ func explore(s *mcp.Server, db store.Store, project string) {
 		if q.Context {
 			return q.exchanges(db, project)
 		}
-		terms, err := q.normalizedTerms()
-		if err != nil {
-			return nil, err
-		}
-		if len(terms) == 0 && (q.Source == "" || q.Session == "") {
+		if q.Text == "" && len(q.Terms) == 0 && (q.Source == "" || q.Session == "") {
 			return nil, errors.New("supply text or source and session_id")
 		}
 		return q.messages(db, project, nil)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"iter"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -109,12 +110,26 @@ func (s Store) Notes(project string) ([]Note, error) {
 	return s.NotesFiltered(project, "", time.Time{}, time.Time{}, 0)
 }
 
+func (n *Note) matches(terms []*regexp.Regexp) bool {
+	for _, term := range terms {
+		if term.MatchString(n.Text) {
+			continue
+		}
+		d := n.Decision
+		if d == nil || !(term.MatchString(d.Topic) || term.MatchString(d.Rationale) ||
+			term.MatchString(d.Outcome) || slices.ContainsFunc(d.UnverifiedRefs, term.MatchString)) {
+			return false
+		}
+	}
+	return true
+}
+
 // NotesFiltered checks each cited EventRef against live records in the same read
 // snapshot and reports references whose session was later deleted in MissingEvidence.
 // A positive limit (1-500) scans backward from the window's upper bound and stops
 // as soon as limit matching notes are collected; limit 0 returns all matches.
-// A nonempty topic selects only decisions with that exact topic before limiting.
-func (s Store) NotesFiltered(project, topic string, from, until time.Time, limit int) ([]Note, error) {
+// An exact topic and all supplied literal terms must match before limiting.
+func (s Store) NotesFiltered(project, topic string, from, until time.Time, limit int, terms ...string) ([]Note, error) {
 	if topic != "" && !action.ValidID(topic) {
 		return nil, errors.New("invalid decision topic")
 	}
@@ -127,8 +142,12 @@ func (s Store) NotesFiltered(project, topic string, from, until time.Time, limit
 	if !from.IsZero() && !until.IsZero() && !from.Before(until) {
 		return nil, errors.New("use increasing dates")
 	}
+	matchers, err := CompileTerms(terms)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Note, 0, limit)
-	err := s.view(func(db *pebble.DB) error {
+	err = s.view(func(db *pebble.DB) error {
 		span := bounds("finding", project)
 		if !from.IsZero() && from.UTC().Year() >= 0 && from.UTC().Year() <= 9999 {
 			span.LowerBound = bounds("finding", project, stamp(from)).LowerBound
@@ -170,6 +189,9 @@ func (s Store) NotesFiltered(project, topic string, from, until time.Time, limit
 			if row.Observation != "" {
 				row.Text = row.Observation
 				row.Legacy = append(json.RawMessage(nil), v...)
+			}
+			if !row.matches(matchers) {
+				continue
 			}
 			row.MissingEvidence = nil
 			for ref := range row.citations() {
