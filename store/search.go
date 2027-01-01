@@ -46,21 +46,25 @@ const (
 
 // Use the smallest rune in the regexp (?i) equivalence class. Lowercasing
 // alone would miss pairs such as S/ſ and σ/ς. Collisions only add candidates.
+func foldRune(r rune) rune {
+	if r < utf8.RuneSelf {
+		if 'a' <= r && r <= 'z' {
+			r -= 'a' - 'A'
+		}
+		return r
+	}
+	first := r
+	for next := unicode.SimpleFold(first); next != first; next = unicode.SimpleFold(next) {
+		r = min(r, next)
+	}
+	return r
+}
+
 func trigrams(text string, yield func(int) bool) {
 	var a, b uint64
 	n := 0
 	for _, r := range text {
-		if r < utf8.RuneSelf {
-			if 'a' <= r && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-		} else {
-			first := r
-			for next := unicode.SimpleFold(first); next != first; next = unicode.SimpleFold(next) {
-				r = min(r, next)
-			}
-		}
-		c := uint64(r)
+		c := uint64(foldRune(r))
 		if n >= 2 {
 			x := a<<42 | b<<21 | c
 			x ^= x >> 30
@@ -108,7 +112,7 @@ func (w *indexWriter) add(b *pebble.Batch, r record, ref []byte) error {
 		w.page = make(map[int][]byte)
 	}
 	offset := w.count % pageDocs
-	trigrams(r.Content, func(g int) bool {
+	mark := func(g int) bool {
 		p := w.page[g]
 		if p == nil {
 			p = make([]byte, pageDocs/8)
@@ -116,6 +120,10 @@ func (w *indexWriter) add(b *pebble.Batch, r record, ref []byte) error {
 		}
 		p[offset/8] |= 1 << (offset % 8)
 		return true
+	}
+	trigrams(r.Content, mark)
+	wordsIn(r.Content, func(_ int, word string) bool {
+		return indexWord(word, mark)
 	})
 	w.count++
 	if w.count%pageDocs == 0 {
@@ -152,13 +160,13 @@ func (w *indexWriter) finish(b *pebble.Batch) error {
 	if err := w.flushPage(b); err != nil {
 		return err
 	}
-	return put(b, key(searchVersion, w.project, "count"), w.count)
+	return put(b, key(searchVersion, w.project, "count-words"), w.count)
 }
 
 // Only projects that have used indexed search pay its write cost.
 func openIndex(r pebble.Reader, project string) (*indexWriter, error) {
 	w := &indexWriter{project: project}
-	ok, err := get(r, key(searchVersion, project, "count"), &w.count)
+	ok, err := get(r, key(searchVersion, project, "count-words"), &w.count)
 	if !ok || err != nil {
 		return nil, err
 	}
@@ -288,6 +296,10 @@ func (s Store) ScanTerms(project string, from, until time.Time, terms []string, 
 			return true
 		})
 	}
+	return s.scanPostings(project, from, until, grams, context, visit)
+}
+
+func (s Store) scanPostings(project string, from, until time.Time, grams []int, context bool, visit func(action.Event) error) error {
 	if len(grams) == 0 {
 		return s.ScanEvents(project, from, until, visit)
 	}
