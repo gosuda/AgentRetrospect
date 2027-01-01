@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gosuda/AgentRetrospect/action"
 	"github.com/gosuda/AgentRetrospect/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -449,5 +452,212 @@ func TestMCPProjectEvidence(t *testing.T) {
 		if run(ctx, badArgs, strings.NewReader(""), io.Discard, io.Discard) == nil {
 			t.Fatalf("accepted invalid --words invocation: %v", badArgs)
 		}
+	}
+}
+
+func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	for _, src := range []string{"claude", "codex", "agy"} {
+		invoke(t, "", "enable", src)
+	}
+
+	base := time.Now().UTC().Truncate(time.Second)
+	preStart := base.Add(-15 * time.Minute).Format(time.RFC3339Nano)
+	ev := func(src, sess, turn, id string, at time.Time, typ, content, usage string) string {
+		u := ""
+		if usage != "" {
+			u = "," + usage
+		}
+		return fmt.Sprintf(`{"schema_version":1,"source":%q,"project_id":"lifecycle","session_id":%q,"turn_id":%q,"event_id":%q,"timestamp":%q,"type":%q,"content":%q%s}`,
+			src, sess, turn, id, at.UTC().Format(time.RFC3339Nano), typ, content, u)
+	}
+
+	// 1. Import pre-decision sessions across multiple agents:
+	//    - recurring friction (unit tests passed while merge-tree consumer check was skipped)
+	//    - positive practice worth repeating (upfront lockfile + verify-merge check praised by developer)
+	//    - counterexample (docs-only typo fix where lockfile check did not apply, with unknown usage)
+	preClaude := strings.Join([]string{
+		ev("claude", "s-friction-1", "t1", "u1", base.Add(-10*time.Minute), "user_message", "Refactor webhook retry handler", ""),
+		ev("claude", "s-friction-1", "t1", "a1", base.Add(-10*time.Minute+5*time.Second), "assistant_message", "Ran unit tests only; handler ready", `"usage":{"kind":"measured","tokens":120}`),
+		ev("claude", "s-friction-1", "t2", "u2", base.Add(-9*time.Minute), "user_message", "Unit tests missed merge-tree drift; run verify-merge check before closing", ""),
+		ev("claude", "s-friction-1", "t2", "a2", base.Add(-9*time.Minute+5*time.Second), "assistant_message", "Ran verify-merge check and fixed caller", `"usage":{"kind":"estimated","tokens":80}`),
+		ev("claude", "s-docs", "t1", "u1", base.Add(-4*time.Minute), "user_message", "Fix typo in README quick start", ""),
+		ev("claude", "s-docs", "t1", "a1", base.Add(-4*time.Minute+5*time.Second), "assistant_message", "Updated README typo without running lockfile checks", ""),
+	}, "\n")
+	preCodex := strings.Join([]string{
+		ev("codex", "s-friction-2", "t1", "u1", base.Add(-7*time.Minute), "user_message", "Update transport router signature", ""),
+		ev("codex", "s-friction-2", "t1", "a1", base.Add(-7*time.Minute+5*time.Second), "assistant_message", "Package unit tests passed", `"usage":{"kind":"measured","tokens":90}`),
+		ev("codex", "s-friction-2", "t2", "u2", base.Add(-6*time.Minute), "user_message", "Please run verify-merge check across the merged main tree too", ""),
+		ev("codex", "s-friction-2", "t2", "a2", base.Add(-6*time.Minute+5*time.Second), "assistant_message", "Verified merge-tree build green", `"usage":{"kind":"measured","tokens":60}`),
+	}, "\n")
+	preAgy := strings.Join([]string{
+		ev("agy", "s-praise", "t1", "u1", base.Add(-3*time.Minute), "user_message", "Bump workspace dependencies", ""),
+		ev("agy", "s-praise", "t1", "a1", base.Add(-3*time.Minute+5*time.Second), "assistant_message", "Checked lockfile integrity and verify-merge gate before opening PR", `"usage":{"kind":"measured","tokens":110}`),
+		ev("agy", "s-praise", "t2", "u2", base.Add(-2*time.Minute), "user_message", "Good catch running verify-merge and lockfile checks upfront", ""),
+		ev("agy", "s-praise", "t2", "a2", base.Add(-2*time.Minute+5*time.Second), "assistant_message", "Will keep that check for dependency updates", `"usage":{"kind":"measured","tokens":30}`),
+	}, "\n")
+	invoke(t, preClaude, "import", "--source", "claude", "--format", "jsonl")
+	invoke(t, preCodex, "import", "--source", "codex", "--format", "jsonl")
+	invoke(t, preAgy, "import", "--source", "agy", "--format", "jsonl")
+
+	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	a, b := mcp.NewInMemoryTransports()
+	ss, err := server(db, "lifecycle", true).Connect(ctx, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ss.Close() })
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "single-agent", Version: "1"}, nil).Connect(ctx, b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		r, err := client.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil || r.IsError {
+			t.Fatalf("%s(%v): err=%v res=%+v", name, args, err, r)
+		}
+		return r.Content[0].(*mcp.TextContent).Text
+	}
+	reject := func(name string, args map[string]any) {
+		t.Helper()
+		r, err := client.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil || !r.IsError {
+			t.Fatalf("expected error from %s(%v): err=%v res=%+v", name, args, err, r)
+		}
+	}
+
+	// Reject malformed or zero/out-of-range/non-increasing RFC 3339 bounds.
+	for _, bad := range []map[string]any{
+		{"from": "2026/01/02"},
+		{"from": "0001-01-01"},
+		{"from": "0001-01-01T00:00:00Z"},
+		{"from": "0001-01-01T09:00:00+09:00"},
+		{"until": "9999-12-31T23:00:00-02:00"},
+		{"from": "2026-06-01T12:00:00Z", "until": "2026-06-01T12:00:00Z"},
+		{"from": "2026-06-01T12:00:00.000000002Z", "until": "2026-06-01T12:00:00.000000001Z"},
+	} {
+		reject("overview", bad)
+		reject("notes", bad)
+	}
+
+	if ov := call("overview", map[string]any{"from": preStart}); !strings.Contains(ov, `"unknown_turns":1`) || !strings.Contains(ov, `"claude"`) || !strings.Contains(ov, `"codex"`) || !strings.Contains(ov, `"agy"`) {
+		t.Fatalf("unexpected pre-note overview: %s", ov)
+	}
+
+	// Surface both friction and praise with full causal prior_request -> previous_reply -> request chains.
+	var searchPacket struct {
+		Count    int        `json:"matched_turns"`
+		Examples []exchange `json:"examples"`
+	}
+	rawCtx := call("search", map[string]any{"text": "verify* merge*", "words": true, "context": true, "role": "user"})
+	if err := json.Unmarshal([]byte(rawCtx), &searchPacket); err != nil || searchPacket.Count != 3 {
+		t.Fatalf("unexpected contextual search: %s (%v)", rawCtx, err)
+	}
+	praiseHit := searchPacket.Examples[0]
+	frictionHit := searchPacket.Examples[1]
+	if praiseHit.PriorRequest == nil || praiseHit.PriorRequest.ID != "u1" || praiseHit.Previous == nil || praiseHit.Previous.ID != "a1" || !strings.Contains(praiseHit.Request.Content, "Good catch") {
+		t.Fatalf("praise exchange missing causal chain: %+v", praiseHit)
+	}
+	if frictionHit.PriorRequest == nil || frictionHit.PriorRequest.ID != "u1" || frictionHit.Previous == nil || frictionHit.Previous.ID != "a1" || !strings.Contains(frictionHit.Request.Content, "verify-merge") {
+		t.Fatalf("friction exchange missing causal chain: %+v", frictionHit)
+	}
+
+	// 2. Developer declines a prose-linting proposal (zero writes), then approves one verify-merge experiment.
+	if got := call("notes", nil); got != "[]" {
+		t.Fatalf("declined proposal must leave zero notes, got: %s", got)
+	}
+	var saved store.Note
+	saveRaw := call("save_note", map[string]any{
+		"text": "Run verify-merge on code and dependency changes before opening a PR.",
+		"evidence": []store.EventRef{
+			{Source: "claude", Session: "s-friction-1", Turn: "t2", ID: "u2"},
+			{Source: "codex", Session: "s-friction-2", Turn: "t2", ID: "u2"},
+			{Source: "agy", Session: "s-praise", Turn: "t2", ID: "u2"},
+		},
+		"decision": map[string]any{
+			"topic":     "verify-merge",
+			"rationale": "Catches merge-tree drift missed by branch-only unit tests without burdening prose-only edits.",
+			"counterexamples": []store.EventRef{
+				{Source: "claude", Session: "s-docs", Turn: "t1", ID: "u1"},
+			},
+		},
+	})
+	if err := json.Unmarshal([]byte(saveRaw), &saved); err != nil || saved.ID == "" || saved.At.IsZero() {
+		t.Fatalf("save_note failed: %s (%v)", saveRaw, err)
+	}
+	savedAt := saved.At.Format(time.RFC3339Nano)
+	afterSaved := saved.At.Add(time.Nanosecond).Format(time.RFC3339Nano)
+
+	// 3. Immediate revisit before follow-up work: 0 post-note turns/requests -> insufficient evidence, not improvement.
+	if postOv := call("overview", map[string]any{"from": savedAt}); postOv != "{}" {
+		t.Fatalf("expected empty post-note overview immediately after save_note, got: %s", postOv)
+	}
+	if postSearch := call("search", map[string]any{"from": savedAt, "text": "verify*", "words": true, "context": true}); !strings.Contains(postSearch, `"matched_turns":0`) {
+		t.Fatalf("expected 0 post-note search matches, got: %s", postSearch)
+	}
+	if gotNotes := call("notes", map[string]any{"from": savedAt, "topic": "verify-merge"}); !strings.Contains(gotNotes, saved.ID) {
+		t.Fatalf("expected saved note at exact recorded_at lower bound: %s", gotNotes)
+	}
+	if gotAfter := call("notes", map[string]any{"from": afterSaved}); gotAfter != "[]" {
+		t.Fatalf("expected 0 notes after recorded_at+1ns: %s", gotAfter)
+	}
+	if gotBefore := call("notes", map[string]any{"until": savedAt}); gotBefore != "[]" {
+		t.Fatalf("expected 0 notes strictly before recorded_at: %s", gotBefore)
+	}
+
+	// 4. Import follow-up sessions starting at exact saved.At (testing zero-gap half-open [preStart, saved.At) vs [saved.At, inf)).
+	postFollowup := strings.Join([]string{
+		ev("claude", "s-post-1", "t1", "u1", saved.At, "user_message", "Add baseline skill installer", ""),
+		ev("claude", "s-post-1", "t1", "a1", saved.At.Add(5*time.Second), "assistant_message", "Ran verify-merge check and go test across packages", `"usage":{"kind":"measured","tokens":140}`),
+		ev("codex", "s-post-2", "t1", "u1", saved.At.Add(time.Minute), "user_message", "Tighten RFC 3339 revisit bounds", ""),
+		ev("codex", "s-post-2", "t1", "a1", saved.At.Add(time.Minute+5*time.Second), "assistant_message", "Verified merge-tree and half-open bounds", `"usage":{"kind":"measured","tokens":100}`),
+	}, "\n")
+	invoke(t, strings.Split(postFollowup, "\n")[0]+"\n"+strings.Split(postFollowup, "\n")[1], "import", "--source", "claude", "--format", "jsonl")
+	invoke(t, strings.Split(postFollowup, "\n")[2]+"\n"+strings.Split(postFollowup, "\n")[3], "import", "--source", "codex", "--format", "jsonl")
+
+	// Label pre/post requests (leaving one post request unclassified so classified vs requests denominator is visible).
+	call("annotate", map[string]any{"items": []store.Annotation{
+		{Ref: store.EventRef{Source: "claude", Session: "s-friction-1", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"correction"}}},
+		{Ref: store.EventRef{Source: "codex", Session: "s-friction-2", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"correction"}}},
+		{Ref: store.EventRef{Source: "agy", Session: "s-praise", Turn: "t2", ID: "u2"}, Labels: store.Labels{"outcome": {"praise"}}},
+		{Ref: store.EventRef{Source: "claude", Session: "s-post-1", Turn: "t1", ID: "u1"}, Labels: store.Labels{"outcome": {"clean"}}},
+	}})
+
+	if preSessions := call("list_sessions", map[string]any{"until": savedAt}); strings.Contains(preSessions, "s-post-1") || !strings.Contains(preSessions, "s-friction-1") {
+		t.Fatalf("until=recorded_at leaked boundary post session: %s", preSessions)
+	}
+	if postSessions := call("list_sessions", map[string]any{"from": savedAt}); !strings.Contains(postSessions, "s-post-1") || !strings.Contains(postSessions, "s-post-2") || strings.Contains(postSessions, "s-praise") {
+		t.Fatalf("from=recorded_at missed exact boundary post session or leaked pre session: %s", postSessions)
+	}
+	if postTrends := call("trends", map[string]any{"from": savedAt, "interval": "all"}); !strings.Contains(postTrends, `"claude":{"requests":1,"classified":1,"matched":1`) || !strings.Contains(postTrends, `"codex":{"requests":1,"classified":0,"matched":1`) {
+		t.Fatalf("unexpected post-note trends denominators: %s", postTrends)
+	}
+
+	// CLI report comparison with both UTC RFC3339Nano and non-UTC timezone offset representation.
+	savedKST := saved.At.In(time.FixedZone("KST", 9*3600)).Format(time.RFC3339Nano)
+	repUTC := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", savedAt, "--compare-from", preStart, "--compare-until", savedAt)
+	repKST := invoke(t, "", "report", "--project", "lifecycle", "--format", "json", "--from", savedKST, "--compare-from", preStart, "--compare-until", savedKST)
+	if repUTC != repKST {
+		t.Fatalf("timezone normalization mismatch:\nutc=%s\nkst=%s", repUTC, repKST)
+	}
+	var rep action.Report
+	if err := json.Unmarshal([]byte(repUTC), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Current.Requests != 2 || rep.Current.Sessions != 2 || rep.Comparison == nil || rep.Comparison.Requests != 7 || rep.Comparison.Sessions != 4 {
+		t.Fatalf("unexpected pre/post cohort counts: %+v (comparison=%+v)", rep.Current, rep.Comparison)
+	}
+
+	// Retire the note via CLI delete-note once codified/obsolete and verify removal.
+	invoke(t, "", "delete-note", "--project", "lifecycle", "--id", saved.ID)
+	if got := call("notes", nil); got != "[]" {
+		t.Fatalf("expected retired note to be deleted, got: %s", got)
 	}
 }

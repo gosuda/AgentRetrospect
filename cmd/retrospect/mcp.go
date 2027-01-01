@@ -13,8 +13,24 @@ import (
 )
 
 type period struct {
-	From  string `json:"from,omitempty" jsonschema:"Inclusive UTC date YYYY-MM-DD"`
-	Until string `json:"until,omitempty" jsonschema:"Exclusive UTC date YYYY-MM-DD"`
+	From  string `json:"from,omitempty" jsonschema:"Inclusive UTC date (YYYY-MM-DD) or RFC 3339 timestamp"`
+	Until string `json:"until,omitempty" jsonschema:"Exclusive UTC date (YYYY-MM-DD) or RFC 3339 timestamp"`
+}
+
+func parseTimeBound(s string) (time.Time, error) {
+	if t, err := time.Parse(time.DateOnly, s); err == nil {
+		t = t.UTC()
+		if !t.IsZero() && t.Year() >= 1 && t.Year() <= 9999 {
+			return t, nil
+		}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		t = t.UTC()
+		if !t.IsZero() && t.Year() >= 1 && t.Year() <= 9999 {
+			return t, nil
+		}
+	}
+	return time.Time{}, errors.New("use YYYY-MM-DD or RFC 3339 timestamps")
 }
 
 type notesQuery struct {
@@ -31,9 +47,9 @@ func (p period) options(project string) (action.ReportOptions, error) {
 		dst   *time.Time
 	}{{p.From, &o.From}, {p.Until, &o.Until}} {
 		if x.value != "" {
-			t, err := time.Parse(time.DateOnly, x.value)
+			t, err := parseTimeBound(x.value)
 			if err != nil {
-				return o, errors.New("use YYYY-MM-DD dates")
+				return o, err
 			}
 			*x.dst = t
 		}

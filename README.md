@@ -99,7 +99,7 @@ The default MCP server exposes seven read/note tools scoped to that single proje
 | `notes` | Find project observations and decisions (`text`, `terms`, `topic`, `from`, `until`, `limit`), flagging deleted citations in `missing_evidence`. |
 | `save_note` | Append an observation citing 1-50 verified messages in this project. |
 
-Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`), and `until` (exclusive UTC `YYYY-MM-DD`). Paged tools return `next_offset`; pass it back as `offset` (page size 1-50, default 10; concurrent imports can shift offsets). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
+Discovery, search, note, and trend tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD` or RFC 3339 timestamp), and `until` (exclusive UTC `YYYY-MM-DD` or RFC 3339 timestamp). Paged tools return `next_offset`; pass it back as `offset` (page size 1-50, default 10; concurrent imports can shift offsets). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
 
 `overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
@@ -206,7 +206,7 @@ The skill keeps interpretation honest without forcing a template:
 | **Known constraint omitted upfront** | Turn `t1` (`u1`): *"Fix the WebSocket reconnect bug."*<br>Turn `t1` (`a1`): Agent patches reconnect backoff and reports `go test ./...` green.<br>Turn `t2` (`u2`): *"It still fails on a fresh client before the first page refresh."* | First-load failure was the known symptom, while verification stopped at unit tests. Stating the observable pass condition upfront would likely have saved a round. |
 | **Constraint discovered during exploration** | Turn `t4` (`u4`): *"Simplify `BillingClient`."*<br>Turn `t4` (`a4`): Agent introduces a `RetryPolicy` interface.<br>Turn `t5` (`u5`): Reviewing the diff exposes that idempotency keys must survive 429 retries while the legacy batch branch has zero callers; the developer drops the new interface and deletes the dead branch instead. | Seeing a concrete proposal clarified which behavior actually had to survive. Changing course was good design work, not a faulty initial prompt. |
 
-If you choose to try a working experiment and save it via `save_note` (with consent), you can revisit it later against newer turns (`recorded_at`), checking counterexamples and changed constraints, or noting plainly that there is not enough comparable work yet to draw a conclusion. Nothing edits `AGENTS.md`, `CLAUDE.md`, or skills automatically. See [Delegating engineering judgment to coding agents](docs/engineering-judgment.md) for a worked example and empirical retrospective.
+If you choose to try a working experiment and save it via `save_note` (with consent), you can revisit it later by passing its `recorded_at` RFC 3339 timestamp directly as `until` (pre-decision baseline `< recorded_at`) and `from` (follow-up turns `>= recorded_at`) across `overview`, `search`, `notes`, `trends`, and CLI `report`, checking counterexamples and changed constraints, noting plainly when there is not enough comparable work yet to draw a conclusion, or retiring an obsolete note with `retrospect delete-note`. Nothing edits `AGENTS.md`, `CLAUDE.md`, or skills automatically. See [Delegating engineering judgment to coding agents](docs/engineering-judgment.md) for a worked example and empirical retrospective.
 
 ---
 
@@ -224,7 +224,7 @@ retrospect show --project app --source claude --session SESSION_ID
 retrospect show --project app --source claude --session SESSION_ID --turn TURN_ID
 ```
 
-`explore` returns `items` and, when more matches exist, `next_offset` (pass it back as `--offset`; `--limit` is 1-50, default 10). Narrow results with `--source`, `--session`, `--role user|assistant`, `--model`, repeatable case-insensitive `--text`, and UTC `--from` (inclusive) / `--until` (exclusive).
+`explore` returns `items` and, when more matches exist, `next_offset` (pass it back as `--offset`; `--limit` is 1-50, default 10). Narrow results with `--source`, `--session`, `--role user|assistant`, `--model`, repeatable case-insensitive `--text` (with optional `--words`), and UTC `--from` (inclusive) / `--until` (exclusive, `YYYY-MM-DD` or RFC 3339).
 
 ### Try the sample
 
