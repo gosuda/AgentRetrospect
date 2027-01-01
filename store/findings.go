@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"iter"
 	"slices"
 	"strings"
 	"time"
@@ -20,9 +21,31 @@ type EventRef struct {
 	ID      string `json:"event_id"`
 }
 
+type Decision struct {
+	Topic           string     `json:"topic" jsonschema:"Stable topic for retrieving related choices"`
+	Rationale       string     `json:"rationale"`
+	Counterexamples []EventRef `json:"counterexamples,omitempty"`
+	Outcome         string     `json:"outcome,omitempty" jsonschema:"Reported result; omit if unknown"`
+	UnverifiedRefs  []string   `json:"unverified_refs,omitempty" jsonschema:"Commit, PR or CI references supplied by the caller, never fetched"`
+}
+
 type NoteInput struct {
 	Text     string     `json:"text"`
 	Evidence []EventRef `json:"evidence"`
+	Decision *Decision  `json:"decision,omitempty"`
+}
+
+func (input NoteInput) citations() iter.Seq[EventRef] {
+	return func(yield func(EventRef) bool) {
+		for _, ref := range input.Evidence {
+			if !yield(ref) {
+				return
+			}
+		}
+		if input.Decision != nil {
+			slices.Values(input.Decision.Counterexamples)(yield)
+		}
+	}
 }
 
 type Note struct {
@@ -38,11 +61,28 @@ func (s Store) SaveNote(project string, input NoteInput) (Note, error) {
 	if !action.ValidID(project) || strings.TrimSpace(input.Text) == "" || len(input.Text) > 8192 || len(input.Evidence) == 0 || len(input.Evidence) > 50 {
 		return Note{}, errors.New("provide a project, text (1-8192 bytes) and 1-50 message references")
 	}
+	if input.Decision != nil {
+		d := *input.Decision
+		if !action.ValidID(d.Topic) || strings.TrimSpace(d.Rationale) == "" || len(d.Rationale)+len(d.Outcome) > 8192 {
+			return Note{}, errors.New("provide a valid topic and rationale (8192 bytes including outcome)")
+		}
+		if len(d.Counterexamples)+len(input.Evidence) > 50 || len(d.UnverifiedRefs) > 50 {
+			return Note{}, errors.New("use at most 50 total message citations and 50 unverified references")
+		}
+		for _, ref := range d.UnverifiedRefs {
+			if !action.ValidID(ref) {
+				return Note{}, errors.New("invalid unverified reference")
+			}
+		}
+		d.Rationale = action.Redact(d.Rationale)
+		d.Outcome = action.Redact(d.Outcome)
+		input.Decision = &d
+	}
 	input.Text = action.Redact(input.Text)
 	n := Note{NoteInput: input, ID: "note-" + rand.Text(), At: time.Now().UTC()}
 	err := s.update(func(b *pebble.Batch) error {
 		seen := make(map[EventRef]bool, len(input.Evidence))
-		for _, ref := range input.Evidence {
+		for ref := range input.citations() {
 			if seen[ref] || !action.ValidSource(ref.Source) || !action.ValidID(ref.Session) || !action.ValidID(ref.Turn) || !action.ValidID(ref.ID) {
 				return errors.New("invalid or duplicate evidence")
 			}
@@ -66,14 +106,18 @@ func (s Store) SaveNote(project string, input NoteInput) (Note, error) {
 
 // Notes keeps the original key order and exposes prior findings without rewriting them.
 func (s Store) Notes(project string) ([]Note, error) {
-	return s.NotesFiltered(project, time.Time{}, time.Time{}, 0)
+	return s.NotesFiltered(project, "", time.Time{}, time.Time{}, 0)
 }
 
 // NotesFiltered checks each cited EventRef against live records in the same read
 // snapshot and reports references whose session was later deleted in MissingEvidence.
 // A positive limit (1-500) scans backward from the window's upper bound and stops
 // as soon as limit matching notes are collected; limit 0 returns all matches.
-func (s Store) NotesFiltered(project string, from, until time.Time, limit int) ([]Note, error) {
+// A nonempty topic selects only decisions with that exact topic before limiting.
+func (s Store) NotesFiltered(project, topic string, from, until time.Time, limit int) ([]Note, error) {
+	if topic != "" && !action.ValidID(topic) {
+		return nil, errors.New("invalid decision topic")
+	}
 	if !action.ValidID(project) {
 		return nil, errors.New("invalid project")
 	}
@@ -120,12 +164,15 @@ func (s Store) NotesFiltered(project string, from, until time.Time, limit int) (
 			if !from.IsZero() && row.At.Before(from) || !until.IsZero() && !row.At.Before(until) {
 				continue
 			}
+			if topic != "" && (row.Decision == nil || row.Decision.Topic != topic) {
+				continue
+			}
 			if row.Observation != "" {
 				row.Text = row.Observation
 				row.Legacy = append(json.RawMessage(nil), v...)
 			}
 			row.MissingEvidence = nil
-			for _, ref := range row.Evidence {
+			for ref := range row.citations() {
 				var ev record
 				ok, err := get(db, key("event", project, ref.Source, ref.Session, ref.ID), &ev)
 				if err != nil {

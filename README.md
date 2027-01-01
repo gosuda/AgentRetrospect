@@ -137,6 +137,30 @@ Record an observation or agreed experiment with `save_note`, supplying 1-50 dist
 
 `save_note` verifies that every reference resolves to a visible message in the active project before committing. Read saved entries from MCP `notes` or `retrospect notes --project sample` (`--from`, `--until`, `--limit`); if a cited session is later deleted, unresolved references appear in `missing_evidence`.
 
+### Recall a decision and its limits
+
+Use `text` for the choice and an optional `decision` for why it applied. With consent, pass the same JSON to MCP `save_note` or the CLI. After importing the demo:
+
+```sh
+retrospect save-note --project sample <<'JSON'
+{
+  "text": "Distinguish a lockfile check from a lint rerun.",
+  "evidence": [{"source":"demo","session_id":"setup","turn_id":"t1","event_id":"a1"}],
+  "decision": {
+    "topic": "package-manager",
+    "rationale": "Only setup explicitly reports checking the lockfile.",
+    "counterexamples": [{"source":"demo","session_id":"lint","turn_id":"t2","event_id":"a2"}],
+    "outcome": "Lockfile verification remains unknown for lint."
+  }
+}
+JSON
+retrospect notes --project sample --topic package-manager --limit 5
+```
+
+MCP `notes` accepts the same exact `topic` filter before `limit`. Revisit the cited turns before applying a choice to a new case. Append a new note under the same topic when the outcome changes. Omit `outcome` when unknown. `topic` and `rationale` are required for decisions. Supporting messages and optional counterexamples share the 50 distinct citation limit and missing-evidence checks.
+
+Optional `decision.unverified_refs` holds up to 50 caller-supplied strings such as `["PR #42", "commit abc1234", "CI run 117"]`. No Git or network lookup occurs. Only message existence is checked, not the interpretation, external references or reported outcome.
+
 ---
 
 ## Reflect on how decisions evolve
