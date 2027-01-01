@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gosuda/AgentRetrospect/action"
+	"github.com/gosuda/AgentRetrospect/skill"
 	"github.com/gosuda/AgentRetrospect/store"
 )
 
@@ -135,5 +136,67 @@ func TestInvalidJSONLDoesNotCommitOrLeak(t *testing.T) {
 	}
 	if got := invoke(t, "", "status"); !strings.Contains(got, `"sessions":[]`) {
 		t.Fatal(got)
+	}
+}
+
+func TestSkillInstallCLISkipsStoreOpenAndProtectsLocalEdits(t *testing.T) {
+	// Point RETROSPECT_HOME inside a simulated Git working tree where store.Open
+	// refuses to open, proving `retrospect skill install` runs without touching Pebble.
+	gitCheckout := t.TempDir()
+	if err := os.Mkdir(filepath.Join(gitCheckout, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(gitCheckout, "db")
+	t.Setenv("RETROSPECT_HOME", home)
+
+	skillsDir := t.TempDir()
+	if out := invoke(t, "", "skill", "install", "--dir", skillsDir); out != "" {
+		t.Fatalf("unexpected output on initial install: %s", out)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("skill install created RETROSPECT_HOME: %v", err)
+	}
+	for _, name := range skill.Names() {
+		want, ok := skill.Bundled(name)
+		if !ok {
+			t.Fatalf("missing bundled %s", name)
+		}
+		got, err := os.ReadFile(filepath.Join(skillsDir, name, "SKILL.md"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s mismatch: %v", name, err)
+		}
+	}
+
+	target := filepath.Join(skillsDir, "agent-retrospect", "SKILL.md")
+	edited := "# Locally customized agent-retrospect\n"
+	if err := os.WriteFile(target, []byte(edited), 0644); err != nil {
+		t.Fatal(err)
+	}
+	declined := invoke(t, "no\n", "skill", "install", "--dir", skillsDir, "--skill", "agent-retrospect")
+	if !strings.Contains(declined, "-# Locally customized agent-retrospect") || !strings.Contains(declined, "[yes/no]") {
+		t.Fatalf("missing diff or prompt: %s", declined)
+	}
+	if got, _ := os.ReadFile(target); string(got) != edited {
+		t.Fatalf("declined CLI install overwrote local file: %q", got)
+	}
+
+	accepted := invoke(t, "yes\n", "skill", "install", "--dir", skillsDir, "--skill", "agent-retrospect")
+	if !strings.Contains(accepted, "[yes/no]") {
+		t.Fatalf("missing confirmation prompt: %s", accepted)
+	}
+	want, _ := skill.Bundled("agent-retrospect")
+	if got, _ := os.ReadFile(target); string(got) != want {
+		t.Fatalf("confirmed CLI install did not update file: %q", got)
+	}
+
+	for _, bad := range [][]string{
+		{"skill"},
+		{"skill", "install"},
+		{"skill", "install", "--dir", skillsDir, "--skill", "unknown"},
+		{"skill", "install", "--dir", skillsDir, "extra"},
+	} {
+		if err := run(context.Background(), bad, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Fatalf("accepted invalid args: %v", bad)
+		}
 	}
 }

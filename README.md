@@ -103,7 +103,14 @@ Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`),
 
 `overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
-Copy [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) into your host's skills folder for project evidence and decision retrospectives, or [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting.
+Install the bundled host skills ([skill/agent-retrospect](skill/agent-retrospect/SKILL.md) for project evidence and decision retrospectives, [skill/agent-retrospect-pr](skill/agent-retrospect-pr/SKILL.md) for PR assessment, and [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting) into your host's skills directory:
+
+```sh
+retrospect skill install --dir ~/.claude/skills
+retrospect skill install --dir ~/.claude/skills --skill agent-retrospect
+```
+
+`skill install` (`--skill all` by default) records the LF-normalized SHA-256 digest of each installed `SKILL.md` in `.retrospect-skill.json` (adopting an older matching installation without rewriting it). Re-running `skill install` leaves current files untouched, upgrades unmodified installations to the new bundled version automatically, and shows a line diff asking `[yes/no]` before replacing any locally edited `SKILL.md` (preserving local edits and the baseline on decline, EOF, or non-interactive `stdin`, and aborting if `SKILL.md` changes during confirmation).
 
 ### Assess a pull request
 

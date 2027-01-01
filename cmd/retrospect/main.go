@@ -17,6 +17,7 @@ import (
 
 	"github.com/gosuda/AgentRetrospect/action"
 	"github.com/gosuda/AgentRetrospect/adapter"
+	"github.com/gosuda/AgentRetrospect/skill"
 	"github.com/gosuda/AgentRetrospect/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -26,6 +27,7 @@ const help = `retrospect: explore local conversation history with your agent
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   capabilities                        show native readers and v1 JSONL capabilities
+  skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
@@ -93,6 +95,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		}
 		readers["jsonl"], _ = adapter.Resolve("", "jsonl")
 		return json.NewEncoder(out).Encode(readers)
+	}
+	if args[0] == "skill" {
+		return skillCommand(args[1:], in, out, diagnostics)
 	}
 	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
 	if err != nil {
@@ -253,4 +258,22 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		return err
 	}
 	return report.Write(out, opts.Format)
+}
+
+func skillCommand(args []string, in io.Reader, out, diagnostics io.Writer) error {
+	if len(args) == 0 || args[0] != "install" {
+		return errors.New("use retrospect skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]")
+	}
+	flags := flag.NewFlagSet("skill install", flag.ContinueOnError)
+	flags.SetOutput(diagnostics)
+	var dir, selection string
+	flags.StringVar(&dir, "dir", "", "destination skills directory (required)")
+	flags.StringVar(&selection, "skill", "all", "agent-retrospect, agent-retrospect-career, agent-retrospect-pr or all")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("supply --dir DIR and optional --skill NAME only")
+	}
+	return skill.Install(dir, selection, in, out)
 }
