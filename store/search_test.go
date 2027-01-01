@@ -145,6 +145,66 @@ func TestDecisionRecallBeforeLimit(t *testing.T) {
 	}
 }
 
+func TestWordAndPrefixSearchIndexIntegrity(t *testing.T) {
+	s, items := searchFixture(t, 80)
+	items[4].Content = "switch npm scripts to workspace build"
+	items[9].Content = "use pnpm workspace lockfile"
+	items[15].Content = "review PR #14 before release"
+	items[18].Content = "project 140 uses v14"
+	items[24].Content = "API v2 적용하고 통합 테스트했습니다"
+	items[29].Content = "단위테스트 통과 및 폴백을 유지"
+	items[35].Content = "migration completed cleanly"
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+
+	queryHits := func(inputs ...string) []string {
+		t.Helper()
+		q, err := ParseWords(inputs...)
+		if err != nil {
+			t.Fatalf("ParseWords(%q): %v", inputs, err)
+		}
+		var got []string
+		err = s.ScanWords("app", time.Time{}, time.Time{}, q, false, func(e action.Event) error {
+			if q.Index(e.Content) >= 0 {
+				got = append(got, e.ID)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	if got := queryHits("npm"); !slices.Equal(got, []string{"4"}) {
+		t.Fatalf("npm matched %v, want [4]", got)
+	}
+	if got := queryHits("PR 14"); !slices.Equal(got, []string{"15"}) {
+		t.Fatalf("PR 14 matched %v, want [15]", got)
+	}
+	if got := queryHits("테스트* API", "v2 적용*"); !slices.Equal(got, []string{"24"}) {
+		t.Fatalf("Korean prefix + multi-input matched %v, want [24]", got)
+	}
+	if got := queryHits("폴백*"); !slices.Equal(got, []string{"29"}) {
+		t.Fatalf("폴백* matched %v, want [29]", got)
+	}
+	if got := queryHits("migrat*"); !slices.Equal(got, []string{"35"}) {
+		t.Fatalf("migrat* matched %v, want [35]", got)
+	}
+	for _, invalid := range [][]string{
+		nil,
+		{""},
+		{"---"},
+		{"pnpm", "   ---   "},
+		{"w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17"},
+	} {
+		if _, err := ParseWords(invalid...); err == nil {
+			t.Fatalf("accepted invalid word query %q", invalid)
+		}
+	}
+}
+
 func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
 	s, items := searchFixture(t, 2)
 	items[1].Session = " doomed "

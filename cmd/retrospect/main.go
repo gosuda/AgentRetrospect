@@ -29,7 +29,7 @@ const help = `retrospect: explore local conversation history with your agent
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
-  explore --project ID [--text TEXT ...] [--role user|assistant] [--model ID] [--source NAME]
+  explore --project ID [--text TEXT ...] [--words] [--role user|assistant] [--model ID] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID [--annotations]     serve project tools on stdio
   save-note --project ID < note.json    append an observation or decision
@@ -45,7 +45,7 @@ const help = `retrospect: explore local conversation history with your agent
   collect                             same flags as import; quiet, fail-open
   report --project ID [--source NAME] [--from DATE --until DATE] [--format markdown|json]
                       [--compare-from DATE --compare-until DATE]
-  context --project ID --text TEXT [--text TEXT ...] [--source NAME] [--session ID]
+  context --project ID --text TEXT [--text TEXT ...] [--words] [--source NAME] [--session ID]
           [--role user|assistant] [--model ID] [--limit 6] [--from DATE --until DATE]
   show --project ID --source NAME --session ID [--turn ID]
   clear-notes --project ID            erase notes, prior findings and legacy decisions, not labels
@@ -155,7 +155,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&query.Session, "session", "", "session ID")
 		flags.StringVar(&query.Role, "role", "", "match user or assistant messages (default both)")
 		flags.StringVar(&query.Model, "model", "", "exact model identifier")
-		addTextFlag(flags, &query, "literal text in a request or reply (repeatable)")
+		addTextFlag(flags, &query, "literal text or --words terms in a request or reply (repeatable)")
+		flags.BoolVar(&query.Words, "words", false, "require all Unicode words in --text in any order (append * for prefix)")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
 	case "notes":
 		flags.StringVar(&topic, "topic", "", "exact decision topic")

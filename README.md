@@ -93,7 +93,7 @@ The default MCP server exposes seven read/note tools scoped to that single proje
 | --- | --- |
 | `overview` | Count sessions, requests, replies, assistant/unknown turns, and usage records, plus `measured_tokens` and `estimated_tokens` by source and model. |
 | `list_sessions` | Page through sessions active in a date window. |
-| `search` | Match one or more case-insensitive literal substrings (`text` / `terms`), filter by `role` or `model`, fetch turn-neighborhood `context`, or browse one session. |
+| `search` | Match case-insensitive literal substrings (`text` / `terms`) or unordered Unicode words/prefixes (`words: true`), filter by `role` or `model`, fetch turn-neighborhood `context`, or browse one session. |
 | `read_turns` | Read unabridged sanitized messages for 1-50 `turn_ids` in a session. |
 | `sample` | Draw a uniform random sample of user requests without replacement. |
 | `notes` | Find project observations and decisions (`text`, `terms`, `topic`, `from`, `until`, `limit`), flagging deleted citations in `missing_evidence`. |
@@ -136,11 +136,11 @@ retrospect context --project sample --text lockfile --session setup --role assis
 
 `context` counts all matching turns (`matched_turns`) and returns the latest six exchanges by default (`limit` 1-50, newest first; `offset` is not used). Repeat `--text` (or pass `terms` in MCP `search`) to require up to 16 substrings in the same matched message. Each example includes `prior_request` (the most recent preceding user request in the window), `previous_reply`, `request`, `earlier_matching_reply` (when an earlier reply in the same turn matched), `last_reply`, and `next_request` within the selected session and date window. Setting `role` (`user` or `assistant`) or `model` restricts which message triggers a match while still returning both sides of the turn.
 
-Omit `context` for chronological message excerpts, or pass `source` and `session_id` without `text` to read a session timeline. When a project mixes languages (such as Korean prompts with English code identifiers and replies), have your agent issue two or three focused literal searches across both languages (`"v1 fallback"` and `"폴백"`, or `"commit"` and `"커밋"`) and read the full exchange before concluding: `"commit"` matches `"do not commit"` as readily as `"commit"`.
+Omit `context` for chronological message excerpts, or pass `source` and `session_id` without `text` to read a session timeline. Add `--words` (or `"words": true` in MCP `search`) to match 1-16 distinct Unicode words or numbers in any order across `--text` / `terms` (`npm` never matches `pnpm`, and `PR 14` never matches `project 140`); append `*` to a word for word-start prefix matching across inflections and Korean particles (`migrat*`, `폴백*`, `테스트*`). When a project mixes languages, issue two or three focused queries across both languages and read the full exchange before concluding: `"commit*"` and `"커밋*"` match `"do not commit"` and `"커밋하지 마"` as readily as an approval.
 
 ### Local index performance
 
-The first literal search of three or more Unicode characters builds local folded-Unicode trigram bitset pages from the project's sanitized messages. That initial build holds the database lock. Subsequent imports update postings incrementally, and `delete` drops the derived index so the next eligible search rebuilds cleanly from remaining sanitized records. `explore --text`, `context --text`, and MCP `search` share the same index: every candidate is verified against the message text so punctuation, case-insensitive matching, and Korean text work identically. Short or very common terms fall back to an ordered timeline scan; include a distinctive identifier or phrase for faster lookups.
+The first word search or literal search of three or more Unicode characters builds local folded-Unicode word, prefix, and trigram bitset pages from the project's sanitized messages. That initial build holds the database lock; older trigram-only indexes rebuild once automatically. Subsequent imports update postings incrementally, and `delete` drops the derived index so the next eligible search rebuilds cleanly from remaining sanitized records. `explore --text`, `context --text`, and MCP `search` share the same index: every candidate is verified against the message text so punctuation, word boundaries, case-insensitive matching, and Korean text work identically. Short or very common terms fall back to an ordered timeline scan; include a distinctive identifier or phrase for faster lookups.
 
 ### Save cited observations
 

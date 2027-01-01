@@ -426,4 +426,28 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if after := invoke(t, "", "notes", "--project", "strict"); strings.Contains(after, n1.ID) || !strings.Contains(after, n2.ID) {
 		t.Fatal(after)
 	}
+
+	// Verify --words / words: true across CLI explore, context, and MCP search.
+	invoke(t, `{"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t1","event_id":"u1","timestamp":"2026-03-10T00:00:00Z","type":"user_message","content":"switch pnpm to npm"}
+{"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t1","event_id":"a1","timestamp":"2026-03-10T00:00:10Z","type":"assistant_message","content":"kept pnpm lockfile"}
+{"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t2","event_id":"u2","timestamp":"2026-03-10T00:01:00Z","type":"user_message","content":"API v2 적용하고 폴백을 테스트했습니다"}
+{"schema_version":1,"source":"demo","project_id":"words","session_id":"w1","turn_id":"t2","event_id":"a2","timestamp":"2026-03-10T00:01:10Z","type":"assistant_message","content":"단위테스트만 재실행"}`, "import", "--source", "demo")
+	wc := connect("words", false)
+	if got := invoke(t, "", "explore", "--project", "words", "--words", "--text", "npm"); !strings.Contains(got, `"event_id":"u1"`) || strings.Contains(got, `"event_id":"a1"`) {
+		t.Fatal(got)
+	}
+	wordCtx := invoke(t, "", "context", "--project", "words", "--words", "--text", "테스트* 폴백*", "--text", "API v2")
+	mcpWordCtx := call(wc, "search", map[string]any{"words": true, "text": "테스트* 폴백*", "terms": []string{"API v2"}, "context": true})
+	if strings.TrimSpace(wordCtx) != mcpWordCtx || !strings.Contains(wordCtx, `"prior_request":{"`) || !strings.Contains(wordCtx, `"event_id":"u1"`) || !strings.Contains(wordCtx, `"matched_turns":1`) {
+		t.Fatalf("cli=%s\nmcp=%s", wordCtx, mcpWordCtx)
+	}
+	for _, badArgs := range [][]string{
+		{"explore", "--project", "words", "--words"},
+		{"explore", "--project", "words", "--words", "--source", "demo", "--session", "w1"},
+		{"explore", "--project", "words", "--words", "--text", "npm", "--text", "---"},
+	} {
+		if run(ctx, badArgs, strings.NewReader(""), io.Discard, io.Discard) == nil {
+			t.Fatalf("accepted invalid --words invocation: %v", badArgs)
+		}
+	}
 }
