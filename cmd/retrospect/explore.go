@@ -257,11 +257,12 @@ func (q searchQuery) messages(db store.Store, project string, turns []string) (r
 }
 
 type exchange struct {
-	Previous *action.Event `json:"previous_reply,omitempty"`
-	Request  *action.Event `json:"request,omitempty"`
-	Match    *action.Event `json:"earlier_matching_reply,omitempty"`
-	Reply    *action.Event `json:"last_reply,omitempty"`
-	Next     *action.Event `json:"next_request,omitempty"`
+	PriorRequest *action.Event `json:"prior_request,omitempty"`
+	Previous     *action.Event `json:"previous_reply,omitempty"`
+	Request      *action.Event `json:"request,omitempty"`
+	Match        *action.Event `json:"earlier_matching_reply,omitempty"`
+	Reply        *action.Event `json:"last_reply,omitempty"`
+	Next         *action.Event `json:"next_request,omitempty"`
 }
 
 // After reply-only turns, link the next request to all still-visible matches
@@ -301,6 +302,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	type cursor struct {
 		turn         string
 		current      *exchange
+		lastRequest  *action.Event
 		matched      bool
 		replyMatched bool
 	}
@@ -323,7 +325,14 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 					linkNextRequest(recent, &e)
 				}
 			}
-			*c = cursor{turn: e.Turn, current: &exchange{Previous: c.current.Reply}}
+			if c.current.Request != nil {
+				c.lastRequest = c.current.Request
+			}
+			*c = cursor{
+				turn:        e.Turn,
+				current:     &exchange{PriorRequest: c.lastRequest, Previous: c.current.Reply},
+				lastRequest: c.lastRequest,
+			}
 		}
 		start := -1
 		if (q.Role == "" || e.Type == q.Role+"_message") && (q.Model == "" || e.Model == q.Model) {
