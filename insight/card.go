@@ -1,0 +1,264 @@
+// Package insight manages a Git-backed, user-scoped vault of distilled operator judgments,
+// syncs active rules to host configurations, measures post-rule recurrence against Store,
+// and retires mechanized rules from prompt budgets.
+package insight
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/gosuda/AgentRetrospect/action"
+	"github.com/gosuda/AgentRetrospect/store"
+)
+
+const (
+	ScopeTaste   = "taste"
+	ScopeTrait   = "trait"
+	ScopeProject = "project"
+
+	StateCandidate  = "candidate"
+	StateActive     = "active"
+	StateMechanized = "mechanized"
+
+	MaxCardsPerTopic    = 20
+	MaxActiveTasteCards = 12
+)
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+func ValidSlug(s string) bool {
+	return slugPattern.MatchString(s) &&
+		!strings.Contains(s, "..") &&
+		!strings.HasSuffix(s, ".") &&
+		action.ValidID(s)
+}
+
+// ProjectSlug maps a workspace path, Git remote, or project identifier to a portable filename slug.
+func ProjectSlug(projectID string) string {
+	projectID = strings.TrimSpace(projectID)
+	if ValidSlug(projectID) {
+		return projectID
+	}
+	norm := strings.ReplaceAll(projectID, `\`, "/")
+	norm = strings.TrimRight(norm, "/")
+	norm = strings.TrimSuffix(norm, ".git")
+	if idx := strings.LastIndexByte(norm, '/'); idx >= 0 && idx+1 < len(norm) {
+		norm = norm[idx+1:]
+	}
+	if idx := strings.LastIndexByte(norm, ':'); idx >= 0 && idx+1 < len(norm) {
+		norm = norm[idx+1:]
+	}
+	norm = strings.ToLower(norm)
+	var b strings.Builder
+	lastDash := false
+	for _, r := range norm {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.'
+		if ok {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := b.String()
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", "-")
+	}
+	out = strings.Trim(out, "._-")
+	if len(out) > 64 {
+		out = strings.Trim(out[:64], "._-")
+	}
+	if !ValidSlug(out) {
+		return "project"
+	}
+	return out
+}
+
+func scopeDir(scope string) (string, error) {
+	switch scope {
+	case ScopeTaste:
+		return "taste", nil
+	case ScopeTrait:
+		return "traits", nil
+	case ScopeProject:
+		return "projects", nil
+	default:
+		return "", errors.New("scope must be taste, trait or project")
+	}
+}
+
+func scopeOrder(scope string) int {
+	switch scope {
+	case ScopeTaste:
+		return 0
+	case ScopeTrait:
+		return 1
+	case ScopeProject:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// Evidence points back to a 1st-stage Pebble message without copying raw transcript text.
+type Evidence struct {
+	Project string `json:"project_id,omitempty"`
+	Source  string `json:"source"`
+	Session string `json:"session_id"`
+	Turn    string `json:"turn_id"`
+	ID      string `json:"event_id"`
+}
+
+// Card is one distilled operator judgment tracked across its closed-loop lifecycle:
+// candidate -> active (injected into prompts) -> mechanized (enforced by lint/test, retired from prompts).
+type Card struct {
+	User       string     `json:"user,omitempty"`
+	Scope      string     `json:"scope"`
+	Topic      string     `json:"topic"`
+	ID         string     `json:"id"`
+	Title      string     `json:"title"`
+	Rule       string     `json:"rule"`
+	Rejected   string     `json:"rejected"`
+	Trigger    string     `json:"trigger"`
+	State      string     `json:"state,omitempty"`
+	AppliedAt  string     `json:"applied_at,omitempty"`
+	Watch      []string   `json:"watch,omitempty"`
+	EnforcedBy string     `json:"enforced_by,omitempty"`
+	Evidence   []Evidence `json:"evidence"`
+}
+
+func cleanLine(s string, maxBytes int, field string) (string, error) {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%s contains control characters", field)
+		}
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	s = action.Redact(s)
+	if s == "" || len(s) > maxBytes {
+		return "", fmt.Errorf("%s must be 1-%d bytes", field, maxBytes)
+	}
+	return s, nil
+}
+
+func normalizeTimestamp(raw string, fallback time.Time) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return fallback.UTC().Format(time.RFC3339), nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return "", errors.New("applied_at must be an RFC 3339 timestamp")
+	}
+	t = t.UTC()
+	if t.IsZero() || t.Year() < 1 || t.Year() > 9999 {
+		return "", errors.New("applied_at timestamp out of range")
+	}
+	return t.Format(time.RFC3339Nano), nil
+}
+
+func normalizeCard(defaultUser string, c Card, targetState string, now time.Time) (Card, error) {
+	if c.User == "" {
+		c.User = defaultUser
+	}
+	if !ValidSlug(c.User) {
+		return Card{}, errors.New("invalid user handle")
+	}
+	if _, err := scopeDir(c.Scope); err != nil {
+		return Card{}, err
+	}
+	if c.Scope == ScopeProject && !ValidSlug(c.Topic) && strings.TrimSpace(c.Topic) != "" {
+		c.Topic = ProjectSlug(c.Topic)
+	}
+	if !ValidSlug(c.Topic) {
+		return Card{}, errors.New("invalid topic slug")
+	}
+	if !ValidSlug(c.ID) {
+		return Card{}, errors.New("invalid card id slug")
+	}
+	var err error
+	if c.Title, err = cleanLine(c.Title, 200, "title"); err != nil {
+		return Card{}, err
+	}
+	if c.Rule, err = cleanLine(c.Rule, 2048, "rule"); err != nil {
+		return Card{}, err
+	}
+	if c.Rejected, err = cleanLine(c.Rejected, 2048, "rejected"); err != nil {
+		return Card{}, err
+	}
+	if c.Trigger, err = cleanLine(c.Trigger, 2048, "trigger"); err != nil {
+		return Card{}, err
+	}
+
+	state := targetState
+	if state == "" {
+		state = c.State
+	}
+	if state == "" {
+		state = StateActive
+	}
+	switch state {
+	case StateCandidate, StateActive, StateMechanized:
+		c.State = state
+	default:
+		return Card{}, errors.New("state must be candidate, active or mechanized")
+	}
+
+	if c.State == StateMechanized {
+		if c.EnforcedBy, err = cleanLine(c.EnforcedBy, 512, "enforced_by"); err != nil {
+			return Card{}, errors.New("mechanized card requires enforced_by (test, linter, or check path)")
+		}
+	} else if strings.TrimSpace(c.EnforcedBy) != "" {
+		if c.EnforcedBy, err = cleanLine(c.EnforcedBy, 512, "enforced_by"); err != nil {
+			return Card{}, err
+		}
+	}
+
+	if c.AppliedAt, err = normalizeTimestamp(c.AppliedAt, now); err != nil {
+		return Card{}, err
+	}
+
+	if len(c.Watch) > 8 {
+		return Card{}, errors.New("watch supports at most 8 word-prefix queries")
+	}
+	if len(c.Watch) > 0 {
+		cleanWatch := make([]string, 0, len(c.Watch))
+		for _, w := range c.Watch {
+			cw, err := cleanLine(w, 128, "watch")
+			if err != nil {
+				return Card{}, err
+			}
+			if _, err := store.ParseWords(cw); err != nil {
+				return Card{}, fmt.Errorf("invalid watch word query %q: %w", cw, err)
+			}
+			if !slices.Contains(cleanWatch, cw) {
+				cleanWatch = append(cleanWatch, cw)
+			}
+		}
+		c.Watch = cleanWatch
+	}
+
+	if len(c.Evidence) == 0 || len(c.Evidence) > 50 {
+		return Card{}, errors.New("supply 1-50 evidence references")
+	}
+	dedup := make([]Evidence, 0, len(c.Evidence))
+	for _, ev := range c.Evidence {
+		if !action.ValidID(ev.Project) || !action.ValidSource(ev.Source) || !action.ValidID(ev.Session) || !action.ValidID(ev.Turn) || !action.ValidID(ev.ID) {
+			return Card{}, errors.New("evidence requires valid project_id, source, session_id, turn_id and event_id")
+		}
+		if !slices.Contains(dedup, ev) {
+			dedup = append(dedup, ev)
+		}
+	}
+	c.Evidence = dedup
+	return c, nil
+}

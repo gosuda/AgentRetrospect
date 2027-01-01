@@ -139,7 +139,7 @@ func TestMCPProjectEvidence(t *testing.T) {
 	ctx := t.Context()
 	connect := func(project string, annotations bool) *mcp.ClientSession {
 		a, b := mcp.NewInMemoryTransports()
-		ss, err := server(db, project, annotations).Connect(ctx, a, nil)
+		ss, err := server(db, project, mcpOptions{Annotations: annotations}).Connect(ctx, a, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -506,7 +506,7 @@ func TestSingleAgentDecisionRetrospectiveLifecycle(t *testing.T) {
 	}
 	ctx := t.Context()
 	a, b := mcp.NewInMemoryTransports()
-	ss, err := server(db, "lifecycle", true).Connect(ctx, a, nil)
+	ss, err := server(db, "lifecycle", mcpOptions{Annotations: true}).Connect(ctx, a, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

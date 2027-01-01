@@ -103,7 +103,7 @@ Discovery, search, note, and trend tools accept `source`, `from` (inclusive UTC 
 
 `overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
-Install the bundled host skills ([skill/agent-retrospect](skill/agent-retrospect/SKILL.md) for project evidence and decision retrospectives, [skill/agent-retrospect-pr](skill/agent-retrospect-pr/SKILL.md) for PR assessment, and [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting) into your host's skills directory:
+Install the bundled host skills ([skill/agent-retrospect](skill/agent-retrospect/SKILL.md) for project evidence and decision retrospectives, [skill/agent-retrospect-distill](skill/agent-retrospect-distill/SKILL.md) for closed-loop user insight distillation and recurrence tracking, [skill/agent-retrospect-pr](skill/agent-retrospect-pr/SKILL.md) for PR assessment, and [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting) into your host's skills directory:
 
 ```sh
 retrospect skill install --dir ~/.claude/skills

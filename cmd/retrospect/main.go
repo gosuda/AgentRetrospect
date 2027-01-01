@@ -27,13 +27,16 @@ const help = `retrospect: explore local conversation history with your agent
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   capabilities                        show native readers and v1 JSONL capabilities
-  skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]
+  skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-distill|agent-retrospect-pr|all]
   project register|alias ID PATH      confirm a workspace mapping
   project list                         list workspace mappings
   status                              show settings and session IDs as JSON
   explore --project ID [--text TEXT ...] [--words] [--role user|assistant] [--model ID] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
-  mcp --project ID [--annotations]     serve project tools on stdio
+  mcp --project ID [--annotations] [--insights] [--user HANDLE] [--insights-dir PATH]
+                                      serve project tools on stdio
+  insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize ...
+                                      manage user-scoped distilled insights and recurrence checks
   save-note --project ID < note.json    append an observation or decision
   notes --project ID [--topic TOPIC] [--text TEXT ...] [--from DATE --until DATE] [--limit N]
   delete-note --project ID --id ID    erase one saved note by ID
@@ -112,6 +115,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "insight":
+		return insightCommand(db, args, in, out, diagnostics)
 	case "explore":
 		return exploreCommand(db, args, out, diagnostics)
 	case "annotate", "annotations", "trends":
@@ -157,7 +162,8 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&session, "session", "", "session ID")
 	}
 	var query searchQuery
-	var annotations bool
+	var annotations, insights bool
+	var mcpUser, mcpInsightsDir string
 	switch command {
 	case "context":
 		query.scope.flags(flags)
@@ -184,6 +190,9 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&noteID, "id", "", "note ID (required)")
 	case "mcp":
 		flags.BoolVar(&annotations, "annotations", false, "enable label and trend tools")
+		flags.BoolVar(&insights, "insights", false, "enable 2nd-stage distilled insight tools")
+		flags.StringVar(&mcpUser, "user", "", "default user handle for insight tools")
+		flags.StringVar(&mcpInsightsDir, "insights-dir", "", "insights root directory")
 	case "report":
 		flags.StringVar(&opts.Source, "source", "", "restrict to one source")
 		date("from", &opts.From)
@@ -200,7 +209,17 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	}
 	switch command {
 	case "mcp":
-		return server(db, opts.Project, annotations).Run(ctx, &mcp.StdioTransport{})
+		mcpOpts := mcpOptions{Annotations: annotations}
+		if insights {
+			u, v, _, err := resolveInsightTarget(db, mcpUser, mcpInsightsDir)
+			if err != nil {
+				return err
+			}
+			mcpOpts.Insights = true
+			mcpOpts.User = u
+			mcpOpts.Vault = v
+		}
+		return server(db, opts.Project, mcpOpts).Run(ctx, &mcp.StdioTransport{})
 	case "context":
 		packet, err := query.exchanges(db, opts.Project)
 		if err != nil {
@@ -266,13 +285,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 
 func skillCommand(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	if len(args) == 0 || args[0] != "install" {
-		return errors.New("use retrospect skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]")
+		return errors.New("use retrospect skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-distill|agent-retrospect-pr|all]")
 	}
 	flags := flag.NewFlagSet("skill install", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var dir, selection string
 	flags.StringVar(&dir, "dir", "", "destination skills directory (required)")
-	flags.StringVar(&selection, "skill", "all", "agent-retrospect, agent-retrospect-career, agent-retrospect-pr or all")
+	flags.StringVar(&selection, "skill", "all", "agent-retrospect, agent-retrospect-career, agent-retrospect-distill, agent-retrospect-pr or all")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}

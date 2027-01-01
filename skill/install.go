@@ -23,6 +23,9 @@ var rawRetrospectSkill string
 //go:embed agent-retrospect-career/SKILL.md
 var rawCareerSkill string
 
+//go:embed agent-retrospect-distill/SKILL.md
+var rawDistillSkill string
+
 const (
 	skillFile    = "SKILL.md"
 	baselineFile = ".retrospect-skill.json"
@@ -45,6 +48,7 @@ func defaultCatalog() []bundledSkill {
 	return []bundledSkill{
 		{name: "agent-retrospect", text: normalizeLF(rawRetrospectSkill)},
 		{name: "agent-retrospect-career", text: normalizeLF(rawCareerSkill)},
+		{name: "agent-retrospect-distill", text: normalizeLF(rawDistillSkill)},
 		{name: "agent-retrospect-pr", text: normalizeLF(assessment)},
 	}
 }
@@ -108,7 +112,7 @@ func selectSkills(catalog []bundledSkill, selection string) ([]bundledSkill, err
 			return []bundledSkill{item}, nil
 		}
 	}
-	return nil, fmt.Errorf("unknown skill %q; use agent-retrospect, agent-retrospect-career, agent-retrospect-pr or all", selection)
+	return nil, fmt.Errorf("unknown skill %q; use agent-retrospect, agent-retrospect-career, agent-retrospect-distill, agent-retrospect-pr or all", selection)
 }
 
 func canPrompt(in io.Reader) bool {

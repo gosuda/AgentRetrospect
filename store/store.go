@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -17,12 +18,15 @@ var ErrNoEvents = errors.New("no matching events; see retrospect status")
 
 // Policy is read once per snapshot, including within the atomic write batch.
 type policy struct {
-	Enabled  map[string]bool `json:"enabled"`
-	Excluded map[string]bool `json:"excluded"`
+	Enabled     map[string]bool `json:"enabled"`
+	Excluded    map[string]bool `json:"excluded"`
+	DefaultUser string          `json:"default_user,omitempty"`
+	InsightsDir string          `json:"insights_dir,omitempty"`
+	SyncTargets []string        `json:"sync_targets,omitempty"`
 }
 
 func settings(r pebble.Reader) (policy, error) {
-	p := policy{map[string]bool{}, map[string]bool{}}
+	p := policy{Enabled: map[string]bool{}, Excluded: map[string]bool{}}
 	_, err := get(r, key("policy"), &p)
 	return p, err
 }
@@ -266,10 +270,72 @@ func (s Store) Delete(project, source, session string) error {
 }
 
 type Status struct {
-	Path     string    `json:"database"`
-	Enabled  []string  `json:"enabled"`
-	Excluded []string  `json:"excluded"`
-	Sessions []Session `json:"sessions"`
+	Path        string    `json:"database"`
+	DefaultUser string    `json:"default_user,omitempty"`
+	InsightsDir string    `json:"insights_dir,omitempty"`
+	SyncTargets []string  `json:"sync_targets,omitempty"`
+	Enabled     []string  `json:"enabled"`
+	Excluded    []string  `json:"excluded"`
+	Sessions    []Session `json:"sessions"`
+}
+
+func (s Store) DatabasePath() string { return s.path }
+
+func (s Store) DefaultInsightsDir() string {
+	return filepath.Join(filepath.Dir(s.path), "insights")
+}
+
+type InsightDefaults struct {
+	User        string
+	Dir         string
+	SyncTargets []string
+}
+
+func (s Store) SetInsightDefaults(cfg InsightDefaults) error {
+	if cfg.User != "" && !action.ValidSource(cfg.User) {
+		return errors.New("invalid user handle")
+	}
+	if cfg.Dir != "" && !action.ValidID(cfg.Dir) {
+		return errors.New("invalid insights directory")
+	}
+	for _, t := range cfg.SyncTargets {
+		if !action.ValidID(t) {
+			return errors.New("invalid sync target path")
+		}
+	}
+	return s.update(func(b *pebble.Batch) error {
+		p, err := settings(b)
+		if err != nil {
+			return err
+		}
+		if cfg.User != "" {
+			p.DefaultUser = cfg.User
+		}
+		if cfg.Dir != "" {
+			p.InsightsDir = cfg.Dir
+		}
+		if len(cfg.SyncTargets) > 0 {
+			p.SyncTargets = slices.Clone(cfg.SyncTargets)
+		}
+		return put(b, key("policy"), p)
+	})
+}
+
+func (s Store) GetInsightDefaults() (InsightDefaults, error) {
+	var out InsightDefaults
+	err := s.view(func(db *pebble.DB) error {
+		p, err := settings(db)
+		if err != nil {
+			return err
+		}
+		out = InsightDefaults{
+			User:        p.DefaultUser,
+			Dir:         p.InsightsDir,
+			SyncTargets: slices.Clone(p.SyncTargets),
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (s Store) Status() (Status, error) {
@@ -279,6 +345,9 @@ func (s Store) Status() (Status, error) {
 		if err != nil {
 			return err
 		}
+		out.DefaultUser = p.DefaultUser
+		out.InsightsDir = p.InsightsDir
+		out.SyncTargets = slices.Clone(p.SyncTargets)
 		for k := range p.Enabled {
 			out.Enabled = append(out.Enabled, k)
 		}

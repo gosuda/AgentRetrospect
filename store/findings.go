@@ -268,3 +268,78 @@ func (s Store) ClearNotes(project string) error {
 		return nil
 	})
 }
+
+// InsightEvidence identifies a visible message in a named project for 2nd-stage distillation.
+type InsightEvidence struct {
+	Project string `json:"project_id"`
+	Source  string `json:"source"`
+	Session string `json:"session_id"`
+	Turn    string `json:"turn_id"`
+	ID      string `json:"event_id"`
+}
+
+var syntheticReviewPrefixes = []string{
+	"fix:",
+	"<!-- coderabbit",
+	"@coderabbitai",
+	"greptile review",
+	"copilot review",
+}
+
+func isSyntheticReviewDump(content string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(content))
+	for _, p := range syntheticReviewPrefixes {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyInsightEvidence resolves 1-50 evidence references in a single Pebble snapshot and
+// enforces that at least one cited message is a non-synthetic human user request.
+func (s Store) VerifyInsightEvidence(defaultProject string, lockToDefaultProject bool, refs []InsightEvidence) ([]InsightEvidence, error) {
+	if len(refs) == 0 || len(refs) > 50 {
+		return nil, errors.New("supply 1-50 evidence references")
+	}
+	resolved := make([]InsightEvidence, len(refs))
+	err := s.view(func(db *pebble.DB) error {
+		seen := make(map[InsightEvidence]bool, len(refs))
+		hasHumanUser := false
+		for i, ref := range refs {
+			if strings.TrimSpace(ref.Project) == "" {
+				ref.Project = defaultProject
+			}
+			if lockToDefaultProject && ref.Project != defaultProject {
+				return errors.New("evidence project_id must match the MCP server project")
+			}
+			if !action.ValidID(ref.Project) || !action.ValidSource(ref.Source) || !action.ValidID(ref.Session) || !action.ValidID(ref.Turn) || !action.ValidID(ref.ID) {
+				return errors.New("invalid evidence reference")
+			}
+			if seen[ref] {
+				return errors.New("duplicate evidence reference")
+			}
+			seen[ref] = true
+			var row record
+			ok, err := get(db, key("event", ref.Project, ref.Source, ref.Session, ref.ID), &row)
+			if err != nil {
+				return err
+			}
+			if !ok || row.Turn != ref.Turn || row.Type == action.UsageOnly {
+				return errors.New("evidence does not match a visible message in project " + ref.Project)
+			}
+			if row.Type == action.User && !isSyntheticReviewDump(row.Content) {
+				hasHumanUser = true
+			}
+			resolved[i] = ref
+		}
+		if !hasHumanUser {
+			return errors.New("insight evidence must cite at least one human user request (excluding synthetic review dumps)")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
