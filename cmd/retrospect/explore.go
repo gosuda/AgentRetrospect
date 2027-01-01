@@ -209,8 +209,8 @@ func exploreCommand(db store.Store, args []string, out, diagnostics io.Writer) e
 
 func (q *scope) flags(f *flag.FlagSet) {
 	f.StringVar(&q.Source, "source", "", "agent source")
-	f.StringVar(&q.From, "from", "", "inclusive UTC date")
-	f.StringVar(&q.Until, "until", "", "exclusive UTC date")
+	f.StringVar(&q.From, "from", "", "inclusive UTC date (YYYY-MM-DD) or RFC 3339 timestamp")
+	f.StringVar(&q.Until, "until", "", "exclusive UTC date (YYYY-MM-DD) or RFC 3339 timestamp")
 }
 
 func (p *page) flags(f *flag.FlagSet) {

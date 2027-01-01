@@ -55,7 +55,7 @@ const help = `retrospect: explore local conversation history with your agent
   delete --project ID --source NAME --session ID
 
 Native files: %s. Other sources use v1 JSONL.
-Dates: YYYY-MM-DD UTC; until is exclusive. Data: RETROSPECT_HOME or user config/AgentRetrospect.
+Dates: YYYY-MM-DD UTC or RFC 3339 (normalized to UTC); until is exclusive. Data: RETROSPECT_HOME or user config/AgentRetrospect.
 `
 
 func main() {
@@ -143,7 +143,11 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	var topic string
 	flags.StringVar(&opts.Project, "project", "", "project ID (required)")
 	date := func(name string, dst *time.Time) {
-		flags.Func(name, "UTC date (YYYY-MM-DD)", func(s string) error { t, err := time.Parse(time.DateOnly, s); *dst = t; return err })
+		flags.Func(name, "UTC date (YYYY-MM-DD) or RFC 3339 timestamp", func(s string) error {
+			t, err := parseTimeBound(s)
+			*dst = t
+			return err
+		})
 	}
 	if command == "delete" || command == "show" {
 		if command == "show" {
