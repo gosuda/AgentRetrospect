@@ -113,6 +113,38 @@ func TestScanTermsAndScanSessionIntegrity(t *testing.T) {
 	}
 }
 
+func TestDecisionRecallBeforeLimit(t *testing.T) {
+	s, items := searchFixture(t, 1)
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+	input := NoteInput{
+		Text:     "Retain the wrapper",
+		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
+		Decision: &Decision{
+			Topic:          "leases",
+			Rationale:      "Owns rollback",
+			Outcome:        "재연결 confirmed",
+			UnverifiedRefs: []string{"https://github.com/example/project/pull/7"},
+		},
+	}
+	first, err := s.SaveNote("app", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Decision.Outcome = "Unknown"
+	if _, err := s.SaveNote("app", input); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1, "LEASE", "wrapper", "rollBACK", "재연결", "/pull/7")
+	if err != nil || len(hits) != 1 || hits[0].ID != first.ID {
+		t.Fatalf("newer unrelated outcome displaced decision: %+v %v", hits, err)
+	}
+	if hits, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1, "session_id"); err != nil || len(hits) != 0 {
+		t.Fatalf("matched internal metadata: %+v %v", hits, err)
+	}
+}
+
 func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
 	s, items := searchFixture(t, 2)
 	items[1].Session = " doomed "

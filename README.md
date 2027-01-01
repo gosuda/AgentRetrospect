@@ -96,7 +96,7 @@ The default MCP server exposes seven read/note tools scoped to that single proje
 | `search` | Match one or more case-insensitive literal substrings (`text` / `terms`), filter by `role` or `model`, fetch turn-neighborhood `context`, or browse one session. |
 | `read_turns` | Read unabridged sanitized messages for 1-50 `turn_ids` in a session. |
 | `sample` | Draw a uniform random sample of user requests without replacement. |
-| `notes` | Read saved project observations (`from`, `until`, `limit`), flagging any deleted references in `missing_evidence`. |
+| `notes` | Find project observations and decisions (`text`, `terms`, `topic`, `from`, `until`, `limit`), flagging deleted citations in `missing_evidence`. |
 | `save_note` | Append an observation citing 1-50 verified messages in this project. |
 
 Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`), and `until` (exclusive UTC `YYYY-MM-DD`). Paged tools return `next_offset`; pass it back as `offset` (page size 1-50, default 10; concurrent imports can shift offsets). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
@@ -104,6 +104,27 @@ Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD`),
 `overview` and CLI `report` share the same turn-level aggregation: an absent usage kind returns `null`, a recorded zero returns `0`, and every assistant turn (including delayed `usage` events and blank `model` fields on `usage` events) attaches to the turn's first assistant reply (or first usage event when no reply exists).
 
 Copy [skill/agent-retrospect](skill/agent-retrospect/SKILL.md) into your host's skills folder for project evidence and decision retrospectives, or [skill/agent-retrospect-career](skill/agent-retrospect-career/SKILL.md) for evidence-backed career reflection and resume drafting.
+
+### Assess a pull request
+
+In a trusted host connected to the relevant project, select the **`assess_pr` MCP prompt** and supply one argument:
+
+```json
+{"url":"https://github.com/gosuda/AgentRetrospect/pull/20"}
+```
+
+If your host lacks MCP prompts, install [agent-retrospect-pr](skill/agent-retrospect-pr/SKILL.md) and ask it to assess the URL. Both use the same workflow. The **host** needs read access to GitHub via its connector or `gh`. The server neither contacts GitHub nor sends history in the prompt. As with any MCP search, the host may share retrieved evidence with its model provider.
+
+The host checks the diff and CI at the current revision, retrieves related decisions and counterexamples, then recommends `accept`, `revise`, `human_decision` or `insufficient_evidence`. It separates direction from merge readiness, names unnecessary work and gives concrete stop conditions. Missing project history limits the assessment to current evidence. No review is posted, no note is saved and nothing is merged.
+
+To inspect the same local evidence without knowing the exact topic:
+
+```sh
+retrospect notes --project app --text "fallback" --text "webhook" --limit 5
+retrospect context --project app --text "webhook" --limit 3
+```
+
+`notes` matches all supplied case-insensitive literal substrings (up to 16, via `text`/`terms` or repeated `--text`) within one note, across its text, topic, rationale, outcome and unverified references. Exact `topic` and date filters still apply before `limit`. A matching URL is not verification; check the referenced PR and revision.
 
 ### Search with context and across languages
 
@@ -327,7 +348,7 @@ retrospect clear-annotations --project app
 | `action/` | Event validation, credential redaction, bounded Markdown/JSON previews, and streaming usage reports. |
 | `store/` | Pebble persistence, timeline ordering, folded-Unicode trigram bitset indexing, notes, and request annotations. |
 | `cmd/retrospect/` | CLI subcommands, incremental file watcher, and stdio MCP server. |
-| `skill/` | Portable host skills for [decision retrospectives](skill/agent-retrospect/SKILL.md) and [career reflection](skill/agent-retrospect-career/SKILL.md). |
+| `skill/` | Portable host skills for [PR assessment](skill/agent-retrospect-pr/SKILL.md), [decision retrospectives](skill/agent-retrospect/SKILL.md) and [career reflection](skill/agent-retrospect-career/SKILL.md). |
 
 ```sh
 go vet ./...
