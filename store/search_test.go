@@ -147,7 +147,7 @@ func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
 	if err != nil || len(notes) != 2 || len(notes[0].MissingEvidence) != 1 || notes[0].MissingEvidence[0].Session != "doomed" || len(notes[1].MissingEvidence) != 0 {
 		t.Fatalf("missing_evidence mismatch: %+v %v", notes, err)
 	}
-	limited, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 1)
+	limited, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1)
 	if err != nil || len(limited) != 1 || limited[0].ID != second.ID {
 		t.Fatalf("limit failed: %+v %v", limited, err)
 	}
@@ -158,18 +158,18 @@ func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	twoLatest, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 2)
+	twoLatest, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 2)
 	if err != nil || len(twoLatest) != 2 || twoLatest[0].ID != second.ID || twoLatest[1].ID != third.ID {
 		t.Fatalf("reverse limit order failed: %+v %v", twoLatest, err)
 	}
-	windowed, err := s.NotesFiltered("app", first.At, third.At, 1)
+	windowed, err := s.NotesFiltered("app", "", first.At, third.At, 1)
 	if err != nil || len(windowed) != 1 || windowed[0].ID != second.ID {
 		t.Fatalf("bounded window + limit failed: %+v %v", windowed, err)
 	}
-	if _, err := s.NotesFiltered("app", time.Time{}, time.Time{}, -1); err == nil {
+	if _, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, -1); err == nil {
 		t.Fatal("accepted negative note limit")
 	}
-	if _, err := s.NotesFiltered("app", time.Time{}, time.Time{}, 501); err == nil {
+	if _, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 501); err == nil {
 		t.Fatal("accepted note limit > 500")
 	}
 	if err := s.DeleteNote("app", "note-does-not-exist"); err == nil {

@@ -32,7 +32,8 @@ const help = `retrospect: explore local conversation history with your agent
   explore --project ID [--text TEXT ...] [--role user|assistant] [--model ID] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
   mcp --project ID [--annotations]     serve project tools on stdio
-  notes --project ID [--from DATE --until DATE] [--limit N]
+  save-note --project ID < note.json    append an observation or decision
+  notes --project ID [--topic TOPIC] [--from DATE --until DATE] [--limit N]
   delete-note --project ID --id ID    erase one saved note by ID
   annotate --project ID               replace request labels from a JSON batch on stdin
   annotations --project ID [--unclassified] [--offset N --limit N]
@@ -121,19 +122,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "mcp", "notes", "delete-note", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
-		return projectCommand(ctx, db, command, args, out, diagnostics)
+	case "mcp", "save-note", "notes", "delete-note", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
+		return projectCommand(ctx, db, command, args, in, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
 	}
 }
 
-func projectCommand(ctx context.Context, db store.Store, command string, args []string, out, diagnostics io.Writer) error {
+func projectCommand(ctx context.Context, db store.Store, command string, args []string, in io.Reader, out, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var opts action.ReportOptions
 	var source, session, turn, noteID string
 	var noteLimit int
+	var topic string
 	flags.StringVar(&opts.Project, "project", "", "project ID (required)")
 	date := func(name string, dst *time.Time) {
 		flags.Func(name, "UTC date (YYYY-MM-DD)", func(s string) error { t, err := time.Parse(time.DateOnly, s); *dst = t; return err })
@@ -156,6 +158,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		addTextFlag(flags, &query, "literal text in a request or reply (repeatable)")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
 	case "notes":
+		flags.StringVar(&topic, "topic", "", "exact decision topic")
 		date("from", &opts.From)
 		date("until", &opts.Until)
 		flags.Func("limit", "latest 1-500 notes (default all)", func(s string) error {
@@ -193,8 +196,20 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 			return err
 		}
 		return json.NewEncoder(out).Encode(packet)
+	case "save-note":
+		var input store.NoteInput
+		decoder := json.NewDecoder(in)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&input); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+			return errors.New("expected one note JSON object on stdin")
+		}
+		item, err := db.SaveNote(opts.Project, input)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(item)
 	case "notes":
-		items, err := db.NotesFiltered(opts.Project, opts.From, opts.Until, noteLimit)
+		items, err := db.NotesFiltered(opts.Project, topic, opts.From, opts.Until, noteLimit)
 		if err != nil {
 			return err
 		}

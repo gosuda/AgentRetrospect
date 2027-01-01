@@ -282,6 +282,28 @@ func TestMCPProjectEvidence(t *testing.T) {
 	if rep := invoke(t, "", "report", "--project", "strict", "--source", "demo", "--format", "json"); !strings.Contains(rep, `"tokens":50`) || !strings.Contains(rep, `"claude-opus"`) || !strings.Contains(rep, `"gpt-5"`) || strings.Contains(rep, `"unknown":{`) {
 		t.Fatal(rep)
 	}
+	const choice = `{"text":"Keep external fallback","evidence":[{"source":"demo","session_id":"s1","turn_id":"t1","event_id":"u1"}],"decision":{"topic":"fallback","rationale":"External caller password=privateValue","outcome":"token=privateResult","unverified_refs":["PR #7"],"counterexamples":[{"source":"demo","session_id":"s2","turn_id":"t2","event_id":"u2"}]}}`
+	for _, bad := range []string{
+		choice + choice,
+		strings.Replace(choice, `"s2"`, `"missing"`, 1),
+		strings.Replace(choice, `"PR #7"`, `"token=privateRef"`, 1),
+	} {
+		if run(ctx, []string{"save-note", "--project", "strict"}, strings.NewReader(bad), io.Discard, io.Discard) == nil {
+			t.Fatal("accepted invalid decision")
+		}
+	}
+	if got := call(sc, "notes", nil); got != "[]" {
+		t.Fatal("invalid decision persisted", got)
+	}
+	invoke(t, choice, "save-note", "--project", "strict")
+	var decision map[string]any
+	if err := json.Unmarshal([]byte(strings.Replace(choice, `"fallback"`, `"other"`, 1)), &decision); err != nil {
+		t.Fatal(err)
+	}
+	call(sc, "save_note", decision)
+	if got := invoke(t, "", "notes", "--project", "strict", "--topic", "other"); !strings.Contains(got, `"topic":"other"`) || strings.Contains(got, "private") {
+		t.Fatal(got)
+	}
 	var n1, n2 store.Note
 	if json.Unmarshal([]byte(call(sc, "save_note", map[string]any{"text": "n1", "evidence": []store.EventRef{{Source: "demo", Session: "s1", Turn: "t1", ID: "a1"}, {Source: "demo", Session: "s2", Turn: "t2", ID: "a2"}}})), &n1) != nil {
 		t.Fatal("save n1")
@@ -290,6 +312,13 @@ func TestMCPProjectEvidence(t *testing.T) {
 		t.Fatal("save n2")
 	}
 	invoke(t, "", "delete", "--project", "strict", "--source", "demo", "--session", "s2")
+	gotDecision := call(sc, "notes", map[string]any{"topic": "fallback", "limit": 1})
+	var choices []store.Note
+	if err := json.Unmarshal([]byte(gotDecision), &choices); err != nil || len(choices) != 1 || choices[0].Decision == nil ||
+		choices[0].Decision.Topic != "fallback" || len(choices[0].MissingEvidence) != 1 || choices[0].MissingEvidence[0].ID != "u2" ||
+		!strings.Contains(gotDecision, `"unverified_refs":["PR #7"]`) || strings.Contains(gotDecision, "private") {
+		t.Fatal(gotDecision, err)
+	}
 	if ns := call(sc, "notes", nil); !strings.Contains(ns, `"missing_evidence":[{"source":"demo","session_id":"s2"`) {
 		t.Fatal(ns)
 	}
