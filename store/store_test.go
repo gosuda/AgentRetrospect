@@ -94,51 +94,69 @@ func TestJSONKVPrivacyAndDeletion(t *testing.T) {
 	}
 }
 
-func TestLegacyFindingsRemainReadableAndClearable(t *testing.T) {
+func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 	dir := t.TempDir()
 	s, err := store.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{})
-	if err != nil {
+	if err := s.Configure("enable", "local"); err != nil {
 		t.Fatal(err)
 	}
-	for key, value := range map[string]string{
-		`["review","p","1"]`:      `{"pattern_id":"a","action":"keep","plan":"old"}`,
-		`["finding","p","1","f"]`: `{"id":"f","observation":"one-off","pattern_id":"a","hypothesis":"uncertain"}`,
-		`["finding","q","1","g"]`: `{"id":"g","observation":"keep-other-project"}`,
-	} {
-		if err := db.Set([]byte(key), []byte(value), pebble.Sync); err != nil {
-			t.Fatal(err)
-		}
+	base := time.Unix(20000, 0).UTC()
+	events := []action.Event{
+		{Version: 1, Source: "local", Project: "p1", Session: "s1", Turn: "1", ID: "u1", Time: base, Type: action.User, Content: "Delete legacy compat wrappers immediately."},
+		{Version: 1, Source: "local", Project: "p1", Session: "s1", Turn: "1", ID: "a1", Time: base.Add(time.Second), Type: action.Assistant, Content: "Removed legacy wrappers."},
+		{Version: 1, Source: "local", Project: "p1", Session: "s1", Turn: "2", ID: "bot1", Time: base.Add(2 * time.Second), Type: action.User, Content: "FIX: keep backward shim"},
+		{Version: 1, Source: "local", Project: "p2", Session: "s2", Turn: "1", ID: "c1", Time: base.Add(3 * time.Second), Type: action.User, Content: "Keep v1 webhook endpoint until mobile rollout completes."},
 	}
-	if err := db.Close(); err != nil {
+	if _, err := s.Import("local", "", events); err != nil {
 		t.Fatal(err)
 	}
-	notes, err := s.Notes("p")
-	if err != nil || len(notes) != 1 || notes[0].Text != "one-off" || !bytes.Contains(notes[0].Legacy, []byte("uncertain")) {
-		t.Fatal(notes, err)
+
+	ev, ce, err := s.VerifyInsightCitations("p1", false,
+		[]store.InsightEvidence{{Source: "local", Session: "s1", Turn: "1", ID: "u1"}, {Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "a1"}},
+		[]store.InsightEvidence{{Project: "p2", Source: "local", Session: "s2", Turn: "1", ID: "c1"}},
+	)
+	if err != nil || len(ev) != 2 || ev[0].Project != "p1" || len(ce) != 1 || ce[0].Project != "p2" {
+		t.Fatalf("unexpected verified citations: ev=%+v ce=%+v err=%v", ev, ce, err)
 	}
-	if err := s.ClearNotes(""); err == nil {
-		t.Fatal("accepted empty project")
+
+	// Reject cross-project counterexample when locked to MCP server project.
+	if _, _, err := s.VerifyInsightCitations("p1", true,
+		[]store.InsightEvidence{{Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
+		[]store.InsightEvidence{{Project: "p2", Source: "local", Session: "s2", Turn: "1", ID: "c1"}},
+	); err == nil {
+		t.Fatal("accepted cross-project citation under lockToDefaultProject")
 	}
-	if err := s.ClearNotes("p"); err != nil {
+
+	// Reject overlap between evidence and counterexamples.
+	if _, _, err := s.VerifyInsightCitations("p1", false,
+		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
+		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
+	); err == nil {
+		t.Fatal("accepted duplicate citation across evidence and counterexamples")
+	}
+
+	// Reject assistant-only or synthetic review dump evidence.
+	if _, _, err := s.VerifyInsightCitations("p1", false,
+		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "a1"}},
+		nil,
+	); err == nil {
+		t.Fatal("accepted assistant-only evidence without human user turn")
+	}
+	if _, _, err := s.VerifyInsightCitations("p1", false,
+		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "2", ID: "bot1"}},
+		nil,
+	); err == nil {
+		t.Fatal("accepted synthetic review dump as human user request")
+	}
+
+	if err := s.SetInsightDefaults(store.InsightDefaults{User: "gosunuts", Dir: filepath.Join(dir, "insights"), SyncTargets: []string{filepath.Join(dir, "rule.md")}}); err != nil {
 		t.Fatal(err)
 	}
-	if notes, err = s.Notes("p"); err != nil || len(notes) != 0 {
-		t.Fatal(notes, err)
-	}
-	if other, err := s.Notes("q"); err != nil || len(other) != 1 {
-		t.Fatal(other, err)
-	}
-	db, err = pebble.Open(filepath.Join(dir, "pebble"), &pebble.Options{ReadOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, closer, err := db.Get([]byte(`["review","p","1"]`)); err == nil {
-		closer.Close()
-		t.Fatal("retained legacy review record after ClearNotes")
+	cfg, err := s.GetInsightDefaults()
+	if err != nil || cfg.User != "gosunuts" || len(cfg.SyncTargets) != 1 {
+		t.Fatalf("unexpected insight defaults: %+v %v", cfg, err)
 	}
 }

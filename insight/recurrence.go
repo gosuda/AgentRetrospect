@@ -52,6 +52,9 @@ func CheckRecurrence(db store.Store, projects []string, cards []Card) ([]RuleRec
 		for _, ev := range c.Evidence {
 			cited[[4]string{ev.Project, ev.Source, ev.Session, ev.ID}] = true
 		}
+		for _, ce := range c.Counterexamples {
+			cited[[4]string{ce.Project, ce.Source, ce.Session, ce.ID}] = true
+		}
 
 		preReqTotal, postReqTotal := 0, 0
 		preHitSet := map[[4]string]bool{}

@@ -113,38 +113,6 @@ func TestScanTermsAndScanSessionIntegrity(t *testing.T) {
 	}
 }
 
-func TestDecisionRecallBeforeLimit(t *testing.T) {
-	s, items := searchFixture(t, 1)
-	if _, err := s.Import("demo", "", items); err != nil {
-		t.Fatal(err)
-	}
-	input := NoteInput{
-		Text:     "Retain the wrapper",
-		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
-		Decision: &Decision{
-			Topic:          "leases",
-			Rationale:      "Owns rollback",
-			Outcome:        "재연결 confirmed",
-			UnverifiedRefs: []string{"https://github.com/example/project/pull/7"},
-		},
-	}
-	first, err := s.SaveNote("app", input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	input.Decision.Outcome = "Unknown"
-	if _, err := s.SaveNote("app", input); err != nil {
-		t.Fatal(err)
-	}
-	hits, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1, "LEASE", "wrapper", "rollBACK", "재연결", "/pull/7")
-	if err != nil || len(hits) != 1 || hits[0].ID != first.ID {
-		t.Fatalf("newer unrelated outcome displaced decision: %+v %v", hits, err)
-	}
-	if hits, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1, "session_id"); err != nil || len(hits) != 0 {
-		t.Fatalf("matched internal metadata: %+v %v", hits, err)
-	}
-}
-
 func TestWordAndPrefixSearchIndexIntegrity(t *testing.T) {
 	s, items := searchFixture(t, 80)
 	items[4].Content = "switch npm scripts to workspace build"
@@ -202,80 +170,6 @@ func TestWordAndPrefixSearchIndexIntegrity(t *testing.T) {
 		if _, err := ParseWords(invalid...); err == nil {
 			t.Fatalf("accepted invalid word query %q", invalid)
 		}
-	}
-}
-
-func TestNoteMissingEvidenceAndSingleNoteDelete(t *testing.T) {
-	s, items := searchFixture(t, 2)
-	items[1].Session = " doomed "
-	items[1].Session = "doomed"
-	if _, err := s.Import("demo", "", items); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Notes(""); err == nil {
-		t.Fatal("accepted empty project in Notes")
-	}
-	first, err := s.SaveNote("app", NoteInput{
-		Text: "spans two sessions",
-		Evidence: []EventRef{
-			{Source: "demo", Session: "chat", Turn: "0", ID: "0"},
-			{Source: "demo", Session: "doomed", Turn: "1", ID: "1"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := s.SaveNote("app", NoteInput{
-		Text:     "surviving note",
-		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Delete("app", "demo", "doomed"); err != nil {
-		t.Fatal(err)
-	}
-	notes, err := s.Notes("app")
-	if err != nil || len(notes) != 2 || len(notes[0].MissingEvidence) != 1 || notes[0].MissingEvidence[0].Session != "doomed" || len(notes[1].MissingEvidence) != 0 {
-		t.Fatalf("missing_evidence mismatch: %+v %v", notes, err)
-	}
-	limited, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 1)
-	if err != nil || len(limited) != 1 || limited[0].ID != second.ID {
-		t.Fatalf("limit failed: %+v %v", limited, err)
-	}
-	third, err := s.SaveNote("app", NoteInput{
-		Text:     "latest note",
-		Evidence: []EventRef{{Source: "demo", Session: "chat", Turn: "0", ID: "0"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	twoLatest, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 2)
-	if err != nil || len(twoLatest) != 2 || twoLatest[0].ID != second.ID || twoLatest[1].ID != third.ID {
-		t.Fatalf("reverse limit order failed: %+v %v", twoLatest, err)
-	}
-	windowed, err := s.NotesFiltered("app", "", first.At, third.At, 1)
-	if err != nil || len(windowed) != 1 || windowed[0].ID != second.ID {
-		t.Fatalf("bounded window + limit failed: %+v %v", windowed, err)
-	}
-	if _, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, -1); err == nil {
-		t.Fatal("accepted negative note limit")
-	}
-	if _, err := s.NotesFiltered("app", "", time.Time{}, time.Time{}, 501); err == nil {
-		t.Fatal("accepted note limit > 500")
-	}
-	if err := s.DeleteNote("app", "note-does-not-exist"); err == nil {
-		t.Fatal("deleted non-existent note")
-	}
-	if err := s.DeleteNote("app", first.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.DeleteNote("app", third.ID); err != nil {
-		t.Fatal(err)
-	}
-	remaining, err := s.Notes("app")
-	if err != nil || len(remaining) != 1 || remaining[0].ID != second.ID {
-		t.Fatalf("unexpected remaining notes: %+v %v", remaining, err)
 	}
 }
 

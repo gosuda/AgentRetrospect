@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,39 +21,29 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const help = `retrospect: explore local conversation history with your agent
+const help = `retrospect: explore local conversation history and distill engineering judgment
 
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   capabilities                        show native readers and v1 JSONL capabilities
-  skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-distill|agent-retrospect-pr|all]
+  skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]
   project register|alias ID PATH      confirm a workspace mapping
-  project list                         list workspace mappings
+  project list                        list workspace mappings
   status                              show settings and session IDs as JSON
   explore --project ID [--text TEXT ...] [--words] [--role user|assistant] [--model ID] [--source NAME]
           [--session ID] [--from DATE --until DATE] [--offset N --limit N]
-  mcp --project ID [--annotations] [--insights] [--user HANDLE] [--insights-dir PATH]
-                                      serve project tools on stdio
-  insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize ...
-                                      manage user-scoped distilled insights and recurrence checks
-  save-note --project ID < note.json    append an observation or decision
-  notes --project ID [--topic TOPIC] [--text TEXT ...] [--from DATE --until DATE] [--limit N]
-  delete-note --project ID --id ID    erase one saved note by ID
-  annotate --project ID               replace request labels from a JSON batch on stdin
-  annotations --project ID [--unclassified] [--offset N --limit N]
-  trends --project ID [--interval day|week|month|quarter|year|all]
-      annotations and trends: [--source NAME --from DATE --until DATE]
-      [--label DIMENSION=VALUE ...]
-  import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
-  watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
-  collect                             same flags as import; quiet, fail-open
-  report --project ID [--source NAME] [--from DATE --until DATE] [--format markdown|json]
-                      [--compare-from DATE --compare-until DATE]
   context --project ID --text TEXT [--text TEXT ...] [--words] [--source NAME] [--session ID]
           [--role user|assistant] [--model ID] [--limit 6] [--from DATE --until DATE]
   show --project ID --source NAME --session ID [--turn ID]
-  clear-notes --project ID            erase notes, prior findings and legacy decisions, not labels
-  clear-annotations --project ID      erase only this project's request labels
+  report --project ID [--source NAME] [--from DATE --until DATE] [--format markdown|json]
+                      [--compare-from DATE --compare-until DATE]
+  mcp --project ID [--user HANDLE] [--insights-dir PATH]
+                                      serve project evidence and insight tools on stdio
+  insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize ...
+                                      manage user-scoped distilled insights (<user>/{taste,traits,projects})
+  import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
+  watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
+  collect                             same flags as import; quiet, fail-open
   delete --project ID --source NAME --session ID
 
 Native files: %s. Other sources use v1 JSONL.
@@ -119,8 +108,6 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return insightCommand(db, args, in, out, diagnostics)
 	case "explore":
 		return exploreCommand(db, args, out, diagnostics)
-	case "annotate", "annotations", "trends":
-		return classificationCommand(db, command, args, in, out, diagnostics)
 	case "status":
 		if len(args) != 0 {
 			return errors.New("status takes no arguments")
@@ -132,20 +119,18 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return json.NewEncoder(out).Encode(status)
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
-	case "mcp", "save-note", "notes", "delete-note", "report", "context", "show", "clear-notes", "clear-annotations", "delete":
+	case "mcp", "report", "context", "show", "delete":
 		return projectCommand(ctx, db, command, args, in, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
 	}
 }
 
-func projectCommand(ctx context.Context, db store.Store, command string, args []string, in io.Reader, out, diagnostics io.Writer) error {
+func projectCommand(ctx context.Context, db store.Store, command string, args []string, _ io.Reader, out, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var opts action.ReportOptions
-	var source, session, turn, noteID string
-	var noteLimit int
-	var topic string
+	var source, session, turn string
 	flags.StringVar(&opts.Project, "project", "", "project ID (required)")
 	date := func(name string, dst *time.Time) {
 		flags.Func(name, "UTC date (YYYY-MM-DD) or RFC 3339 timestamp", func(s string) error {
@@ -162,7 +147,6 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		flags.StringVar(&session, "session", "", "session ID")
 	}
 	var query searchQuery
-	var annotations, insights bool
 	var mcpUser, mcpInsightsDir string
 	switch command {
 	case "context":
@@ -173,24 +157,7 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 		addTextFlag(flags, &query, "literal text or --words terms in a request or reply (repeatable)")
 		flags.BoolVar(&query.Words, "words", false, "require all Unicode words in --text in any order (append * for prefix)")
 		flags.IntVar(&query.Limit, "limit", 6, "maximum contextual examples (1-50)")
-	case "notes":
-		flags.StringVar(&topic, "topic", "", "exact decision topic")
-		addTextFlag(flags, &query, "literal text in a note or decision (repeatable)")
-		date("from", &opts.From)
-		date("until", &opts.Until)
-		flags.Func("limit", "latest 1-500 notes (default all)", func(s string) error {
-			n, err := strconv.Atoi(s)
-			if err != nil || n < 1 || n > 500 {
-				return errors.New("use note limit 1-500")
-			}
-			noteLimit = n
-			return nil
-		})
-	case "delete-note":
-		flags.StringVar(&noteID, "id", "", "note ID (required)")
 	case "mcp":
-		flags.BoolVar(&annotations, "annotations", false, "enable label and trend tools")
-		flags.BoolVar(&insights, "insights", false, "enable 2nd-stage distilled insight tools")
 		flags.StringVar(&mcpUser, "user", "", "default user handle for insight tools")
 		flags.StringVar(&mcpInsightsDir, "insights-dir", "", "insights root directory")
 	case "report":
@@ -209,52 +176,22 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 	}
 	switch command {
 	case "mcp":
-		mcpOpts := mcpOptions{Annotations: annotations}
-		if insights {
-			u, v, _, err := resolveInsightTarget(db, mcpUser, mcpInsightsDir)
-			if err != nil {
-				return err
-			}
-			mcpOpts.Insights = true
-			mcpOpts.User = u
-			mcpOpts.Vault = v
+		u, v, _, err := resolveInsightTarget(db, mcpUser, mcpInsightsDir)
+		if err != nil {
+			return err
 		}
-		return server(db, opts.Project, mcpOpts).Run(ctx, &mcp.StdioTransport{})
+		return server(db, opts.Project, u, v).Run(ctx, &mcp.StdioTransport{})
 	case "context":
 		packet, err := query.exchanges(db, opts.Project)
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(out).Encode(packet)
-	case "save-note":
-		var input store.NoteInput
-		decoder := json.NewDecoder(in)
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-			return errors.New("expected one note JSON object on stdin")
-		}
-		item, err := db.SaveNote(opts.Project, input)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(item)
-	case "notes":
-		items, err := db.NotesFiltered(opts.Project, topic, opts.From, opts.Until, noteLimit, query.normalizedTerms()...)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(items)
-	case "delete-note":
-		return db.DeleteNote(opts.Project, noteID)
 	case "delete":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")
 		}
 		return db.Delete(opts.Project, source, session)
-	case "clear-annotations":
-		return db.ClearAnnotations(opts.Project)
-	case "clear-notes":
-		return db.ClearNotes(opts.Project)
 	case "show":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")
@@ -285,13 +222,13 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 
 func skillCommand(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	if len(args) == 0 || args[0] != "install" {
-		return errors.New("use retrospect skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-distill|agent-retrospect-pr|all]")
+		return errors.New("use retrospect skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]")
 	}
 	flags := flag.NewFlagSet("skill install", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var dir, selection string
 	flags.StringVar(&dir, "dir", "", "destination skills directory (required)")
-	flags.StringVar(&selection, "skill", "all", "agent-retrospect, agent-retrospect-career, agent-retrospect-distill, agent-retrospect-pr or all")
+	flags.StringVar(&selection, "skill", "all", "agent-retrospect, agent-retrospect-career, agent-retrospect-pr or all")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}

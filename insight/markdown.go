@@ -37,6 +37,12 @@ func renderTopicFile(user, scope, topic string, cards []Card) []byte {
 		for _, ev := range c.Evidence {
 			b.WriteString("  - `" + formatEvidence(ev) + "`\n")
 		}
+		if len(c.Counterexamples) > 0 {
+			b.WriteString("- **Counterexamples**:\n")
+			for _, ce := range c.Counterexamples {
+				b.WriteString("  - `" + formatEvidence(ce) + "`\n")
+			}
+		}
 	}
 	return []byte(b.String())
 }
@@ -270,7 +276,7 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 
 	var cards []Card
 	var cur *Card
-	inEvidence := false
+	listSection := ""
 
 	flush := func() error {
 		if cur == nil {
@@ -278,6 +284,16 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		}
 		if cur.Rule == "" || cur.Rejected == "" || cur.Trigger == "" || cur.AppliedAt == "" || len(cur.Evidence) == 0 {
 			return fmt.Errorf("card %q missing required fields", cur.ID)
+		}
+		if len(cur.Evidence)+len(cur.Counterexamples) > 50 {
+			return fmt.Errorf("card %q exceeds 50 total citations", cur.ID)
+		}
+		for _, ce := range cur.Counterexamples {
+			for _, ev := range cur.Evidence {
+				if ev == ce {
+					return fmt.Errorf("card %q cites same message in Evidence and Counterexamples", cur.ID)
+				}
+			}
 		}
 		if _, err := time.Parse(time.RFC3339Nano, cur.AppliedAt); err != nil {
 			return fmt.Errorf("card %q has invalid Applied-At %q", cur.ID, cur.AppliedAt)
@@ -293,7 +309,7 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		}
 		cards = append(cards, *cur)
 		cur = nil
-		inEvidence = false
+		listSection = ""
 		return nil
 	}
 
@@ -330,16 +346,20 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		if cur == nil {
 			return nil, errors.New("unexpected content before first card heading")
 		}
-		if inEvidence && strings.HasPrefix(line, "  - `") && strings.HasSuffix(trimmed, "`") {
+		if listSection != "" && strings.HasPrefix(line, "  - `") && strings.HasSuffix(trimmed, "`") {
 			inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "- `"), "`")
 			ev, err := parseEvidence(inner)
 			if err != nil {
 				return nil, fmt.Errorf("card %q: %w", cur.ID, err)
 			}
-			cur.Evidence = append(cur.Evidence, ev)
+			if listSection == "evidence" {
+				cur.Evidence = append(cur.Evidence, ev)
+			} else {
+				cur.Counterexamples = append(cur.Counterexamples, ev)
+			}
 			continue
 		}
-		inEvidence = false
+		listSection = ""
 		switch {
 		case strings.HasPrefix(line, "- **Rule**: "):
 			cur.Rule = strings.TrimPrefix(line, "- **Rule**: ")
@@ -360,7 +380,9 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		case strings.HasPrefix(line, "- **Enforced-By**: "):
 			cur.EnforcedBy = strings.TrimSpace(strings.TrimPrefix(line, "- **Enforced-By**: "))
 		case line == "- **Evidence**:":
-			inEvidence = true
+			listSection = "evidence"
+		case line == "- **Counterexamples**:":
+			listSection = "counterexamples"
 		default:
 			return nil, fmt.Errorf("card %q: unrecognized line %q", cur.ID, line)
 		}

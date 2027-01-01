@@ -82,11 +82,7 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	}
 	ctx := t.Context()
 	tA, tB := mcp.NewInMemoryTransports()
-	ss, err := server(db, "mpc-node", mcpOptions{
-		Insights: true,
-		User:     "gosunuts",
-		Vault:    v,
-	}).Connect(ctx, tA, nil)
+	ss, err := server(db, "mpc-node", "gosunuts", v).Connect(ctx, tA, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

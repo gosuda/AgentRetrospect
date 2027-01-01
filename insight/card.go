@@ -118,19 +118,20 @@ type Evidence struct {
 // Card is one distilled operator judgment tracked across its closed-loop lifecycle:
 // candidate -> active (injected into prompts) -> mechanized (enforced by lint/test, retired from prompts).
 type Card struct {
-	User       string     `json:"user,omitempty"`
-	Scope      string     `json:"scope"`
-	Topic      string     `json:"topic"`
-	ID         string     `json:"id"`
-	Title      string     `json:"title"`
-	Rule       string     `json:"rule"`
-	Rejected   string     `json:"rejected"`
-	Trigger    string     `json:"trigger"`
-	State      string     `json:"state,omitempty"`
-	AppliedAt  string     `json:"applied_at,omitempty"`
-	Watch      []string   `json:"watch,omitempty"`
-	EnforcedBy string     `json:"enforced_by,omitempty"`
-	Evidence   []Evidence `json:"evidence"`
+	User            string     `json:"user,omitempty"`
+	Scope           string     `json:"scope"`
+	Topic           string     `json:"topic"`
+	ID              string     `json:"id"`
+	Title           string     `json:"title"`
+	Rule            string     `json:"rule"`
+	Rejected        string     `json:"rejected"`
+	Trigger         string     `json:"trigger"`
+	State           string     `json:"state,omitempty"`
+	AppliedAt       string     `json:"applied_at,omitempty"`
+	Watch           []string   `json:"watch,omitempty"`
+	EnforcedBy      string     `json:"enforced_by,omitempty"`
+	Evidence        []Evidence `json:"evidence"`
+	Counterexamples []Evidence `json:"counterexamples,omitempty"`
 }
 
 func cleanLine(s string, maxBytes int, field string) (string, error) {
@@ -250,6 +251,9 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	if len(c.Evidence) == 0 || len(c.Evidence) > 50 {
 		return Card{}, errors.New("supply 1-50 evidence references")
 	}
+	if len(c.Evidence)+len(c.Counterexamples) > 50 {
+		return Card{}, errors.New("use at most 50 total evidence and counterexample citations")
+	}
 	dedup := make([]Evidence, 0, len(c.Evidence))
 	for _, ev := range c.Evidence {
 		if !action.ValidID(ev.Project) || !action.ValidSource(ev.Source) || !action.ValidID(ev.Session) || !action.ValidID(ev.Turn) || !action.ValidID(ev.ID) {
@@ -260,5 +264,23 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 		}
 	}
 	c.Evidence = dedup
+
+	if len(c.Counterexamples) > 0 {
+		dedupCounter := make([]Evidence, 0, len(c.Counterexamples))
+		for _, ce := range c.Counterexamples {
+			if !action.ValidID(ce.Project) || !action.ValidSource(ce.Source) || !action.ValidID(ce.Session) || !action.ValidID(ce.Turn) || !action.ValidID(ce.ID) {
+				return Card{}, errors.New("counterexamples require valid project_id, source, session_id, turn_id and event_id")
+			}
+			if slices.Contains(c.Evidence, ce) {
+				return Card{}, errors.New("evidence and counterexamples must not cite the same message")
+			}
+			if !slices.Contains(dedupCounter, ce) {
+				dedupCounter = append(dedupCounter, ce)
+			}
+		}
+		c.Counterexamples = dedupCounter
+	} else {
+		c.Counterexamples = nil
+	}
 	return c, nil
 }

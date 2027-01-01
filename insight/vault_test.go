@@ -43,6 +43,9 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 		Evidence: []insight.Evidence{
 			{Project: `C:\workspace\portal-tunnel`, Source: "agy", Session: "s:1", Turn: "t 1", ID: "u`1"},
 		},
+		Counterexamples: []insight.Evidence{
+			{Project: `C:\workspace\portal-tunnel`, Source: "agy", Session: "s:1", Turn: "t 9", ID: "ce=1"},
+		},
 	}
 
 	// Stage candidate -> invisible to Mount and Sync.
@@ -64,23 +67,26 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	if err != nil || len(live) != 1 || live[0].State != insight.StateActive || live[0].AppliedAt != t1.Format(time.RFC3339) || strings.Contains(live[0].Rule, "secretCanary") {
 		t.Fatalf("unexpected active card: %+v (%v)", live, err)
 	}
-	if len(live[0].Watch) != 2 || live[0].Evidence[0].ID != "u`1" {
-		t.Fatalf("watch or evidence round-trip failed: %+v", live[0])
+	if len(live[0].Watch) != 2 || live[0].Evidence[0].ID != "u`1" || len(live[0].Counterexamples) != 1 || live[0].Counterexamples[0].ID != "ce=1" {
+		t.Fatalf("watch, evidence, or counterexample round-trip failed: %+v", live[0])
 	}
 
-	// Merging 2nd project's evidence preserves original AppliedAt clock.
+	// Merging 2nd project's evidence + counterexample preserves original AppliedAt clock.
 	t2 := t1.Add(2 * time.Hour)
 	extraEv := live[0]
 	extraEv.Evidence = []insight.Evidence{
 		{Project: `C:\workspace\mpc_node`, Source: "codex", Session: "s2", Turn: "t4", ID: "u9"},
+	}
+	extraEv.Counterexamples = []insight.Evidence{
+		{Project: `C:\workspace\mpc_node`, Source: "codex", Session: "s2", Turn: "t8", ID: "ce2"},
 	}
 	up2, err := v.Upsert("gosunuts", []insight.Card{extraEv}, insight.UpsertOptions{Now: t2})
 	if err != nil || up2.Changes[0].Action != "merged_evidence" {
 		t.Fatal(up2, err)
 	}
 	afterMerge, err := v.List(insight.ListFilter{Users: []string{"gosunuts"}})
-	if err != nil || afterMerge[0].AppliedAt != t1.Format(time.RFC3339) || len(afterMerge[0].Evidence) != 2 {
-		t.Fatalf("AppliedAt clock reset on evidence merge: %+v", afterMerge[0])
+	if err != nil || afterMerge[0].AppliedAt != t1.Format(time.RFC3339) || len(afterMerge[0].Evidence) != 2 || len(afterMerge[0].Counterexamples) != 2 {
+		t.Fatalf("AppliedAt clock reset or counterexamples lost on merge: %+v", afterMerge[0])
 	}
 
 	// Promote project -> taste.

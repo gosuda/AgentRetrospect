@@ -253,11 +253,9 @@ func (s Store) Delete(project, source, session string) error {
 		}); err != nil {
 			return err
 		}
-		for _, prefix := range []string{"event", "annotation"} {
-			span := bounds(prefix, project, source, session)
-			if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
-				return err
-			}
+		span := bounds("event", project, source, session)
+		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
+			return err
 		}
 		// Drop derived postings with the session. Rebuild from remaining
 		// sanitized events on the next indexed search, never from source files.

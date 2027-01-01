@@ -313,15 +313,21 @@ func insightUpsertCmd(db store.Store, args []string, in io.Reader, out, diag io.
 
 	for i := range batch.Items {
 		if !*allowExternal {
-			verified, err := verifyCardEvidence(db, *projectFlag, false, batch.Items[i].Evidence)
+			verifiedEv, verifiedCounter, err := verifyCardCitations(db, *projectFlag, false, batch.Items[i].Evidence, batch.Items[i].Counterexamples)
 			if err != nil {
 				return fmt.Errorf("card %d (%s): %w", i+1, batch.Items[i].ID, err)
 			}
-			batch.Items[i].Evidence = verified
+			batch.Items[i].Evidence = verifiedEv
+			batch.Items[i].Counterexamples = verifiedCounter
 		} else if *projectFlag != "" {
 			for j := range batch.Items[i].Evidence {
 				if batch.Items[i].Evidence[j].Project == "" {
 					batch.Items[i].Evidence[j].Project = *projectFlag
+				}
+			}
+			for j := range batch.Items[i].Counterexamples {
+				if batch.Items[i].Counterexamples[j].Project == "" {
+					batch.Items[i].Counterexamples[j].Project = *projectFlag
 				}
 			}
 		}
@@ -337,10 +343,13 @@ func insightUpsertCmd(db store.Store, args []string, in io.Reader, out, diag io.
 	return json.NewEncoder(out).Encode(res)
 }
 
-func verifyCardEvidence(db store.Store, defaultProject string, lockToProject bool, refs []insight.Evidence) ([]insight.Evidence, error) {
-	in := make([]store.InsightEvidence, len(refs))
+func toStoreCitations(refs []insight.Evidence) []store.InsightEvidence {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]store.InsightEvidence, len(refs))
 	for i, r := range refs {
-		in[i] = store.InsightEvidence{
+		out[i] = store.InsightEvidence{
 			Project: r.Project,
 			Source:  r.Source,
 			Session: r.Session,
@@ -348,12 +357,15 @@ func verifyCardEvidence(db store.Store, defaultProject string, lockToProject boo
 			ID:      r.ID,
 		}
 	}
-	checked, err := db.VerifyInsightEvidence(defaultProject, lockToProject, in)
-	if err != nil {
-		return nil, err
+	return out
+}
+
+func fromStoreCitations(refs []store.InsightEvidence) []insight.Evidence {
+	if len(refs) == 0 {
+		return nil
 	}
-	out := make([]insight.Evidence, len(checked))
-	for i, r := range checked {
+	out := make([]insight.Evidence, len(refs))
+	for i, r := range refs {
 		out[i] = insight.Evidence{
 			Project: r.Project,
 			Source:  r.Source,
@@ -362,7 +374,15 @@ func verifyCardEvidence(db store.Store, defaultProject string, lockToProject boo
 			ID:      r.ID,
 		}
 	}
-	return out, nil
+	return out
+}
+
+func verifyCardCitations(db store.Store, defaultProject string, lockToProject bool, evidence, counterexamples []insight.Evidence) ([]insight.Evidence, []insight.Evidence, error) {
+	ev, ce, err := db.VerifyInsightCitations(defaultProject, lockToProject, toStoreCitations(evidence), toStoreCitations(counterexamples))
+	if err != nil {
+		return nil, nil, err
+	}
+	return fromStoreCitations(ev), fromStoreCitations(ce), nil
 }
 
 func insightReviewCmd(db store.Store, args []string, out, diag io.Writer) error {
@@ -595,15 +615,16 @@ type mcpSearchInsightsQuery struct {
 }
 
 type mcpProposeInsightInput struct {
-	Scope    string             `json:"scope" jsonschema:"taste, trait or project"`
-	Topic    string             `json:"topic,omitempty" jsonschema:"Topic slug (for scope=project, defaults to current project slug)"`
-	ID       string             `json:"id" jsonschema:"Kebab-case card slug identifier"`
-	Title    string             `json:"title" jsonschema:"Concise imperative summary"`
-	Rule     string             `json:"rule" jsonschema:"Positive invariant or principle (1-2 sentences)"`
-	Rejected string             `json:"rejected" jsonschema:"Plausible anti-pattern rejected by the operator"`
-	Trigger  string             `json:"trigger" jsonschema:"Condition when this rule applies"`
-	Watch    []string           `json:"watch,omitempty" jsonschema:"1-8 word-prefix probes for post-rule recurrence tracking"`
-	Evidence []insight.Evidence `json:"evidence" jsonschema:"1-50 message references in this project including >=1 human user request"`
+	Scope           string             `json:"scope" jsonschema:"taste, trait or project"`
+	Topic           string             `json:"topic,omitempty" jsonschema:"Topic slug (for scope=project, defaults to current project slug)"`
+	ID              string             `json:"id" jsonschema:"Kebab-case card slug identifier"`
+	Title           string             `json:"title" jsonschema:"Concise imperative summary"`
+	Rule            string             `json:"rule" jsonschema:"Positive invariant or principle (1-2 sentences)"`
+	Rejected        string             `json:"rejected" jsonschema:"Plausible anti-pattern rejected by the operator"`
+	Trigger         string             `json:"trigger" jsonschema:"Condition when this rule applies"`
+	Watch           []string           `json:"watch,omitempty" jsonschema:"1-8 word-prefix probes for post-rule recurrence tracking"`
+	Evidence        []insight.Evidence `json:"evidence" jsonschema:"1-50 message references in this project including >=1 human user request"`
+	Counterexamples []insight.Evidence `json:"counterexamples,omitempty" jsonschema:"Optional opposing or boundary message references in this project (total citations <= 50)"`
 }
 
 func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v insight.Vault) {
@@ -681,21 +702,22 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		if in.Scope == insight.ScopeProject && topic == "" {
 			topic = insight.ProjectSlug(project)
 		}
-		verified, err := verifyCardEvidence(db, project, true, in.Evidence)
+		verifiedEv, verifiedCounter, err := verifyCardCitations(db, project, true, in.Evidence, in.Counterexamples)
 		if err != nil {
 			return nil, err
 		}
 		card := insight.Card{
-			User:     defaultUser,
-			Scope:    in.Scope,
-			Topic:    topic,
-			ID:       in.ID,
-			Title:    in.Title,
-			Rule:     in.Rule,
-			Rejected: in.Rejected,
-			Trigger:  in.Trigger,
-			Watch:    in.Watch,
-			Evidence: verified,
+			User:            defaultUser,
+			Scope:           in.Scope,
+			Topic:           topic,
+			ID:              in.ID,
+			Title:           in.Title,
+			Rule:            in.Rule,
+			Rejected:        in.Rejected,
+			Trigger:         in.Trigger,
+			Watch:           in.Watch,
+			Evidence:        verifiedEv,
+			Counterexamples: verifiedCounter,
 		}
 		return v.Upsert(defaultUser, []insight.Card{card}, insight.UpsertOptions{Stage: true})
 	})

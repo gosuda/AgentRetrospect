@@ -305,8 +305,17 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 	}
 	cur := cards[idx]
 	mergedEv := unionEvidence(cur.Evidence, incoming.Evidence)
-	if len(mergedEv) > 50 {
-		return nil, "", errors.New("merged evidence exceeds 50 references")
+	mergedCounter := unionEvidence(cur.Counterexamples, incoming.Counterexamples)
+	if len(mergedCounter) == 0 {
+		mergedCounter = nil
+	}
+	if len(mergedEv)+len(mergedCounter) > 50 {
+		return nil, "", errors.New("merged evidence and counterexamples exceed 50 references")
+	}
+	for _, ce := range mergedCounter {
+		if slices.Contains(mergedEv, ce) {
+			return nil, "", errors.New("evidence and counterexamples must not cite the same message")
+		}
 	}
 	mergedWatch := unionStrings(cur.Watch, incoming.Watch)
 	if len(mergedWatch) > 8 {
@@ -320,13 +329,15 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		cur.State == incoming.State &&
 		cur.EnforcedBy == incoming.EnforcedBy
 	evSame := slices.Equal(cur.Evidence, mergedEv)
+	counterSame := slices.Equal(cur.Counterexamples, mergedCounter)
 	watchSame := slices.Equal(cur.Watch, mergedWatch)
 
-	if ruleSame && evSame && watchSame {
+	if ruleSame && evSame && counterSame && watchSame {
 		return cards, "unchanged", nil
 	}
 	updated := incoming
 	updated.Evidence = mergedEv
+	updated.Counterexamples = mergedCounter
 	updated.Watch = mergedWatch
 	if ruleSame {
 		// Preserve original AppliedAt so post-rule recurrence window remains honest.
@@ -454,6 +465,7 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 			if opts.Stage {
 				if idx := findCard(liveCards, inc.ID); idx >= 0 {
 					inc.Evidence = unionEvidence(liveCards[idx].Evidence, inc.Evidence)
+					inc.Counterexamples = unionEvidence(liveCards[idx].Counterexamples, inc.Counterexamples)
 					inc.Watch = unionStrings(liveCards[idx].Watch, inc.Watch)
 				}
 			}
