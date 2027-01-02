@@ -149,7 +149,7 @@ func (v Vault) Init(user string) (InitResult, error) {
 	}
 
 	for _, sub := range [][]string{
-		{user, "taste"},
+		{user, "global"},
 		{user, "traits"},
 		{user, "projects"},
 		{user, "telemetry"},
@@ -170,7 +170,7 @@ func (v Vault) Init(user string) (InitResult, error) {
 	}
 	created := false
 	if _, err := os.Stat(profile); os.IsNotExist(err) {
-		body := fmt.Sprintf("user: %s\nschema_version: 1\nscopes:\n  - taste\n  - trait\n  - project\n", user)
+		body := fmt.Sprintf("user: %s\nschema_version: 2\nscopes:\n  - global\n  - trait\n  - project\n", user)
 		if err := writeAtomic(profile, []byte(body)); err != nil {
 			return InitResult{}, err
 		}
@@ -310,8 +310,10 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		return append(cards, incoming), "added", nil
 	}
 	cur := cards[idx]
-	if incoming.Verify == "" && cur.Verify != "" {
-		incoming.Verify = cur.Verify
+	if cur.validateJudgment() != nil {
+		// A reclassified rule must not inherit unreviewed probes or evidence.
+		cards[idx] = incoming
+		return cards, "updated", nil
 	}
 	mergedEv := unionEvidence(cur.Evidence, incoming.Evidence)
 	mergedCounter := unionEvidence(cur.Counterexamples, incoming.Counterexamples)
@@ -332,6 +334,7 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 	}
 
 	ruleSame := cur.Title == incoming.Title &&
+		cur.Impact == incoming.Impact &&
 		cur.Rule == incoming.Rule &&
 		cur.Rejected == incoming.Rejected &&
 		cur.Trigger == incoming.Trigger &&
@@ -398,9 +401,9 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 	}
 
 	if !opts.Stage {
-		tasteAdditions := map[string]int{}
+		globalAdditions := map[string]int{}
 		for _, k := range order {
-			if k.scope != ScopeTaste {
+			if k.scope != ScopeGlobal {
 				continue
 			}
 			livePath, err := v.topicPath(k.user, k.scope, k.topic, false)
@@ -416,22 +419,22 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 					continue
 				}
 				idx := findCard(existing, inc.ID)
-				if idx < 0 || existing[idx].State != StateActive {
-					tasteAdditions[k.user]++
+				if idx < 0 || existing[idx].State != StateActive || existing[idx].validateJudgment() != nil {
+					globalAdditions[k.user]++
 				}
 			}
 		}
-		for u, added := range tasteAdditions {
+		for u, added := range globalAdditions {
 			if added == 0 {
 				continue
 			}
-			curTaste, err := v.List(ListFilter{Users: []string{u}, Scopes: []string{ScopeTaste}, States: []string{StateActive}})
+			curGlobal, err := v.List(ListFilter{Users: []string{u}, Scopes: []string{ScopeGlobal}, States: []string{StateActive}})
 			if err != nil {
 				return UpsertResult{}, err
 			}
-			if len(curTaste)+added > MaxActiveTasteCards {
-				return UpsertResult{}, fmt.Errorf("user %q would have %d active taste rules (max %d); mechanize or merge existing taste rules first",
-					u, len(curTaste)+added, MaxActiveTasteCards)
+			if len(curGlobal)+added > MaxActiveGlobalCards {
+				return UpsertResult{}, fmt.Errorf("user %q would have %d active global rules (max %d); mechanize or merge existing global rules first",
+					u, len(curGlobal)+added, MaxActiveGlobalCards)
 			}
 		}
 	}
@@ -473,7 +476,7 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 
 		for _, inc := range grouped[k] {
 			if opts.Stage {
-				if idx := findCard(liveCards, inc.ID); idx >= 0 {
+				if idx := findCard(liveCards, inc.ID); idx >= 0 && liveCards[idx].validateJudgment() == nil {
 					inc.Evidence = unionEvidence(liveCards[idx].Evidence, inc.Evidence)
 					inc.Counterexamples = unionEvidence(liveCards[idx].Counterexamples, inc.Counterexamples)
 					inc.Watch = unionStrings(liveCards[idx].Watch, inc.Watch)
@@ -582,7 +585,7 @@ func (v Vault) List(f ListFilter) ([]Card, error) {
 	}
 	scopes := f.Scopes
 	if len(scopes) == 0 {
-		scopes = []string{ScopeTaste, ScopeTrait, ScopeProject}
+		scopes = []string{ScopeGlobal, ScopeTrait, ScopeProject}
 	} else {
 		for _, sc := range scopes {
 			if _, err := scopeDir(sc); err != nil {
@@ -636,6 +639,10 @@ func (v Vault) List(f ListFilter) ([]Card, error) {
 					return nil, err
 				}
 				for _, c := range cards {
+					// Keep unclassified records on disk for manual review, never expose them as rules.
+					if c.validateJudgment() != nil {
+						continue
+					}
 					if len(f.States) > 0 && !slices.Contains(f.States, c.State) {
 						continue
 					}
@@ -718,7 +725,7 @@ type MountBundle struct {
 	Cards           []Card   `json:"cards"`
 }
 
-// Mount returns ONLY StateActive cards (taste -> traits -> project), excluding mechanized
+// Mount returns ONLY StateActive cards (global -> traits -> project), excluding mechanized
 // rules so codified invariants spend zero prompt tokens.
 func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	if len(opts.Users) == 0 {
@@ -734,6 +741,11 @@ func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	users, err := v.resolveUsers(opts.Users)
 	if err != nil {
 		return MountBundle{}, err
+	}
+	for _, sc := range opts.Scopes {
+		if _, err := scopeDir(sc); err != nil {
+			return MountBundle{}, err
+		}
 	}
 	for _, tr := range opts.Traits {
 		if !ValidSlug(tr) {
@@ -771,8 +783,8 @@ func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	wantScope := func(sc string) bool {
 		return len(opts.Scopes) == 0 || slices.Contains(opts.Scopes, sc)
 	}
-	if wantScope(ScopeTaste) {
-		if err := collect(ScopeTaste, nil); err != nil {
+	if wantScope(ScopeGlobal) {
+		if err := collect(ScopeGlobal, nil); err != nil {
 			return MountBundle{}, err
 		}
 	}
@@ -1023,7 +1035,7 @@ func (v Vault) PromotionCandidates(opts CandidateOptions) ([]PromotionCandidate,
 	}
 	out := []PromotionCandidate{}
 
-	// 1. Within-user scope broadening (project -> trait -> taste).
+	// 1. Within-user scope broadening (project -> trait -> global).
 	for _, u := range users {
 		if opts.Org != "" && u == opts.Org {
 			continue
@@ -1052,7 +1064,7 @@ func (v Vault) PromotionCandidates(opts CandidateOptions) ([]PromotionCandidate,
 					DistinctProjects: projects,
 					DistinctSessions: sessCount,
 					SuggestedUser:    u,
-					SuggestedScope:   ScopeTaste,
+					SuggestedScope:   ScopeGlobal,
 				})
 			}
 		}
@@ -1205,6 +1217,9 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 		return PromoteResult{}, fmt.Errorf("card %s/%s:%s#%s not found", fromUser, fromScope, fromTopic, fromID)
 	}
 	moving := srcCards[idx]
+	if err := moving.validateJudgment(); err != nil {
+		return PromoteResult{}, err
+	}
 	moving.User = toUser
 	moving.Scope = toScope
 	moving.Topic = toTopic
@@ -1226,14 +1241,14 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 		}
 	}
 
-	if toScope == ScopeTaste && moving.State == StateActive && findCard(dstCards, toID) < 0 && (fromUser != toUser || fromScope != ScopeTaste) {
-		curTaste, err := v.List(ListFilter{Users: []string{toUser}, Scopes: []string{ScopeTaste}, States: []string{StateActive}})
+	if toScope == ScopeGlobal && moving.State == StateActive && findCard(dstCards, toID) < 0 && (fromUser != toUser || fromScope != ScopeGlobal) {
+		curGlobal, err := v.List(ListFilter{Users: []string{toUser}, Scopes: []string{ScopeGlobal}, States: []string{StateActive}})
 		if err != nil {
 			return PromoteResult{}, err
 		}
-		if len(curTaste)+1 > MaxActiveTasteCards {
-			return PromoteResult{}, fmt.Errorf("user %q already has %d active taste rules (max %d); mechanize or merge one first",
-				toUser, len(curTaste), MaxActiveTasteCards)
+		if len(curGlobal)+1 > MaxActiveGlobalCards {
+			return PromoteResult{}, fmt.Errorf("user %q already has %d active global rules (max %d); mechanize or merge one first",
+				toUser, len(curGlobal), MaxActiveGlobalCards)
 		}
 	}
 
@@ -1306,6 +1321,9 @@ func (v Vault) Mechanize(user, ref, enforcedBy string, dryRun bool) (MechanizeRe
 	if idx < 0 {
 		return MechanizeResult{}, fmt.Errorf("card %s:%s#%s not found", scope, topic, id)
 	}
+	if err := cards[idx].validateJudgment(); err != nil {
+		return MechanizeResult{}, err
+	}
 	cards[idx].State = StateMechanized
 	cards[idx].EnforcedBy = cleanBy
 	if !dryRun {
@@ -1348,7 +1366,7 @@ type SyncResult struct {
 	Targets            []SyncTargetResult `json:"targets"`
 }
 
-// Sync compiles active rules into host instruction files (e.g., ~/.gemini/config/rules/gosunuts-taste.md),
+// Sync compiles active rules into host instruction files (e.g., ~/.gemini/config/rules/gosunuts-global.md),
 // refusing to overwrite unmanaged local edits unless Force is set.
 func (v Vault) Sync(opts SyncOptions) (SyncResult, error) {
 	if len(opts.Targets) == 0 {

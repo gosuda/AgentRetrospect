@@ -17,18 +17,18 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const insightHelp = `retrospect insight: closed-loop user judgment vault, host rule sync, and recurrence check
+const insightHelp = `retrospect insight: engineering judgment vault, host rule sync, and recurrence check
 
 Subcommands:
-  init        initialize user vault (<user>/{taste,traits,projects,telemetry,.staging}) and save defaults
+  init        initialize user vault (<user>/{global,traits,projects,telemetry,.staging}) and save defaults
   list        list or search distilled insight cards across scopes and states
-  mount       assemble active (non-mechanized) Markdown or JSON guidance (taste + traits + project)
+  mount       assemble active (non-mechanized) Markdown or JSON guidance (global + traits + project)
   upsert      add, update, or merge insight cards from JSON on stdin or --file
   review      inspect, accept, or drop staged candidate cards in .staging/
   sync        compile active rules into host rule files (excluding mechanized rules)
   check       measure pre- vs. post-rule recurrence rates across local Pebble history
   candidates  list project/trait/org rules confirmed across projects, sessions, or members
-  promote     promote a rule across scopes (project -> trait -> taste) or users (<member> -> gosuda)
+  promote     promote a rule across scopes (project -> trait -> global) or users (<member> -> gosuda)
   mechanize   graduate a rule to lint/test enforcement and retire it from prompt sync/mount
   telemetry   export privacy-safe session steering & recurrence counts to <user>/telemetry/<id>.json
   org-report  aggregate member telemetry and vault cards into an organization improvement report
@@ -39,12 +39,12 @@ Examples:
   retrospect insight init --user gosunuts --dir ./retrospect-insights
   retrospect insight upsert --project app --stage < batch.json
   retrospect insight review --user gosunuts --accept-all
-  retrospect insight sync --user gosuda --user gosunuts --target ~/.gemini/config/rules/gosunuts-taste.md
+  retrospect insight sync --user gosuda --user gosunuts --target ~/.gemini/config/rules/gosunuts-global.md
   retrospect insight check --project app
   retrospect insight telemetry --user gosunuts --snapshot 2027-w01
   retrospect insight org-report --org gosuda --format markdown
-  retrospect insight promote --from-user gosunuts --to-user gosuda --from taste:architecture#no-wrappers
-  retrospect insight mechanize --ref taste:architecture#no-wrappers --by "layer_dag_test.go"
+  retrospect insight promote --from-user gosunuts --to-user gosuda --from global:architecture#no-wrappers
+  retrospect insight mechanize --ref global:architecture#no-wrappers --by "layer_dag_test.go"
 `
 
 type insightBatch struct {
@@ -185,7 +185,7 @@ func canonicalizeEvidenceProjects(ctx context.Context, db store.Store, refs []in
 
 func insightInitCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f := newSubFlagSet("insight init", "initialize a user insight vault and save local defaults",
-		"  retrospect insight init --user gosunuts --dir ./retrospect-insights\n  retrospect insight init --user gosunuts --dir ./retrospect-insights --target ~/.gemini/config/rules/gosunuts-taste.md", diag)
+		"  retrospect insight init --user gosunuts --dir ./retrospect-insights\n  retrospect insight init --user gosunuts --dir ./retrospect-insights --target ~/.gemini/config/rules/gosunuts-global.md", diag)
 	userFlag := f.String("user", "", "user handle slug (required unless RETROSPECT_USER is set)")
 	dirFlag := f.String("dir", "", "insights Git root directory (default: RETROSPECT_HOME/insights)")
 	var targets multiFlag
@@ -219,11 +219,11 @@ func insightInitCmd(db store.Store, args []string, out, diag io.Writer) error {
 
 func insightListCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f := newSubFlagSet("insight list", "list or search distilled insight cards",
-		"  retrospect insight list --user gosunuts\n  retrospect insight list --state active --scope taste --format markdown\n  retrospect insight list --staged", diag)
+		"  retrospect insight list --user gosunuts\n  retrospect insight list --state active --scope global --format markdown\n  retrospect insight list --staged", diag)
 	var users, scopes, topics, states multiFlag
 	f.Var(&users, "user", "user handle(s), '*' selects all users")
 	dirFlag := f.String("dir", "", "insights root directory")
-	f.Var(&scopes, "scope", "taste, trait, project")
+	f.Var(&scopes, "scope", "global, trait, project")
 	f.Var(&topics, "topic", "topic slug")
 	f.Var(&states, "state", "active, mechanized, candidate")
 	text := f.String("text", "", "case-insensitive substring filter")
@@ -271,7 +271,7 @@ func insightMountCmd(db store.Store, args []string, out, diag io.Writer) error {
 	var users, scopes, traits multiFlag
 	f.Var(&users, "user", "user handle(s)")
 	dirFlag := f.String("dir", "", "insights root directory")
-	f.Var(&scopes, "scope", "optional scopes: taste, trait, project")
+	f.Var(&scopes, "scope", "optional scopes: global, trait, project")
 	f.Var(&traits, "trait", "trait topic slug(s) (omit for all traits)")
 	project := f.String("project", "", "optional project ID or slug")
 	role := f.String("role", "", "prompt role: implementer (default) or verifier (context-isolated falsification probes)")
@@ -472,11 +472,11 @@ func insightReviewCmd(db store.Store, args []string, out, diag io.Writer) error 
 
 func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f := newSubFlagSet("insight sync", "compile active rules into host rule files (excluding mechanized rules)",
-		"  retrospect insight sync --target ~/.gemini/config/rules/gosunuts-taste.md\n  retrospect insight sync --dry-run", diag)
+		"  retrospect insight sync --target ~/.gemini/config/rules/gosunuts-global.md\n  retrospect insight sync --dry-run", diag)
 	var users, scopes, targets, traits multiFlag
 	f.Var(&users, "user", "user handle(s)")
 	dirFlag := f.String("dir", "", "insights root directory")
-	f.Var(&scopes, "scope", "scopes to sync: taste (default), trait, project")
+	f.Var(&scopes, "scope", "scopes to sync: global (default), trait, project")
 	f.Var(&targets, "target", "destination Markdown rule file path(s)")
 	f.Var(&traits, "trait", "optional trait slug(s)")
 	project := f.String("project", "", "optional project slug")
@@ -498,18 +498,18 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 		uList = []string{defUser}
 	}
 	if len(uList) == 0 {
-		return requireUser("", "retrospect insight sync --user gosunuts --target ~/.gemini/config/rules/gosunuts-taste.md")
+		return requireUser("", "retrospect insight sync --user gosunuts --target ~/.gemini/config/rules/gosunuts-global.md")
 	}
 	tList := splitCSV(targets)
 	if len(tList) == 0 {
 		tList = defaults.SyncTargets
 	}
 	if len(tList) == 0 {
-		return errors.New("no sync target specified; pass --target FILE:\n  retrospect insight sync --target ~/.gemini/config/rules/gosunuts-taste.md")
+		return errors.New("no sync target specified; pass --target FILE:\n  retrospect insight sync --target ~/.gemini/config/rules/gosunuts-global.md")
 	}
 	scList := splitCSV(scopes)
 	if len(scList) == 0 {
-		scList = []string{insight.ScopeTaste}
+		scList = []string{insight.ScopeGlobal}
 		if len(traits) > 0 {
 			scList = append(scList, insight.ScopeTrait)
 		}
@@ -557,11 +557,7 @@ func insightCheckCmd(ctx context.Context, db store.Store, args []string, out, di
 	if len(uList) == 0 {
 		return requireUser("", "retrospect insight check --user gosunuts --project app")
 	}
-	bundle, err := v.Mount(insight.MountOptions{Users: uList})
-	if err != nil {
-		return err
-	}
-	items, err := insight.CheckRecurrenceMapped(db, splitCSV(projects), bundle.Cards, buildStoreCanonicalMap(ctx, db))
+	items, err := v.CheckRecurrence(db, splitCSV(projects), uList, buildStoreCanonicalMap(ctx, db))
 	if err != nil {
 		return err
 	}
@@ -612,8 +608,8 @@ func insightCandidatesCmd(db store.Store, args []string, out, diag io.Writer) er
 }
 
 func insightPromoteCmd(db store.Store, args []string, out, diag io.Writer) error {
-	f := newSubFlagSet("insight promote", "promote an active rule across scopes (project -> trait -> taste) or users (<member> -> gosuda)",
-		"  retrospect insight promote --from project:portal-tunnel#no-wrappers --to trait:go-architecture\n  retrospect insight promote --from-user gosunuts --to-user gosuda --from taste:architecture#delete-passthrough-wrappers", diag)
+	f := newSubFlagSet("insight promote", "promote an active rule across scopes (project -> trait -> global) or users (<member> -> gosuda)",
+		"  retrospect insight promote --from project:portal-tunnel#no-wrappers --to trait:go-architecture\n  retrospect insight promote --from-user gosunuts --to-user gosuda --from global:architecture#delete-passthrough-wrappers", diag)
 	userFlag := f.String("user", "", "source user handle (alias for --from-user)")
 	fromUserFlag := f.String("from-user", "", "source user handle")
 	toUserFlag := f.String("to-user", "", "destination user handle (for example: gosuda)")
@@ -750,7 +746,7 @@ func insightOrgReportCmd(db store.Store, args []string, out, diag io.Writer) err
 
 func insightMechanizeCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f := newSubFlagSet("insight mechanize", "graduate a rule to lint/test enforcement and retire it from prompt sync",
-		"  retrospect insight mechanize --ref taste:architecture#no-wrappers --by \"mpc-node/layer_dag_test.go\"\n  retrospect insight mechanize --ref trait:go-concurrency#epoch-cas --by \"ast-grep: rules/epoch.yml\" --dry-run", diag)
+		"  retrospect insight mechanize --ref global:architecture#no-wrappers --by \"mpc-node/layer_dag_test.go\"\n  retrospect insight mechanize --ref trait:go-concurrency#epoch-cas --by \"ast-grep: rules/epoch.yml\" --dry-run", diag)
 	userFlag := f.String("user", "", "user handle")
 	dirFlag := f.String("dir", "", "insights root directory")
 	ref := f.String("ref", "", "card reference <scope>:<topic>#<id> (required)")
@@ -760,13 +756,13 @@ func insightMechanizeCmd(db store.Store, args []string, out, diag io.Writer) err
 		return err
 	}
 	if f.NArg() != 0 || strings.TrimSpace(*ref) == "" || strings.TrimSpace(*by) == "" {
-		return errors.New("supply --ref <scope>:<topic>#<id> and --by <enforcing-check>; example:\n  retrospect insight mechanize --ref taste:architecture#no-wrappers --by \"layer_dag_test.go\"")
+		return errors.New("supply --ref <scope>:<topic>#<id> and --by <enforcing-check>; example:\n  retrospect insight mechanize --ref global:architecture#no-wrappers --by \"layer_dag_test.go\"")
 	}
 	user, v, _, err := resolveInsightTarget(db, *userFlag, *dirFlag)
 	if err != nil {
 		return err
 	}
-	if err := requireUser(user, "retrospect insight mechanize --user gosunuts --ref taste:architecture#no-wrappers --by \"layer_dag_test.go\""); err != nil {
+	if err := requireUser(user, "retrospect insight mechanize --user gosunuts --ref global:architecture#no-wrappers --by \"layer_dag_test.go\""); err != nil {
 		return err
 	}
 	res, err := v.Mechanize(user, *ref, *by, *dryRun)
@@ -787,7 +783,7 @@ type mcpMountQuery struct {
 
 type mcpSearchInsightsQuery struct {
 	Users  []string `json:"users,omitempty" jsonschema:"User handles to search (defaults to configured user; '*' for all)"`
-	Scopes []string `json:"scopes,omitempty" jsonschema:"Filter scopes: taste, trait, project"`
+	Scopes []string `json:"scopes,omitempty" jsonschema:"Filter scopes: global, trait, project"`
 	Topics []string `json:"topics,omitempty" jsonschema:"Filter topic slugs"`
 	States []string `json:"states,omitempty" jsonschema:"Filter states: active, mechanized, candidate"`
 	Query  string   `json:"query,omitempty" jsonschema:"Case-insensitive substring query"`
@@ -795,14 +791,15 @@ type mcpSearchInsightsQuery struct {
 }
 
 type mcpProposeInsightInput struct {
-	Scope           string             `json:"scope" jsonschema:"taste, trait or project"`
+	Scope           string             `json:"scope" jsonschema:"global, trait or project"`
 	Topic           string             `json:"topic,omitempty" jsonschema:"Topic slug (for scope=project, defaults to current project slug)"`
 	ID              string             `json:"id" jsonschema:"Kebab-case card slug identifier"`
 	Title           string             `json:"title" jsonschema:"Concise imperative summary"`
+	Impact          string             `json:"impact" jsonschema:"Engineering concern: correctness, reliability, security, performance, maintainability or verification"`
 	Rule            string             `json:"rule" jsonschema:"Positive invariant or principle (1-2 sentences)"`
 	Rejected        string             `json:"rejected" jsonschema:"Plausible anti-pattern rejected by the operator"`
 	Trigger         string             `json:"trigger" jsonschema:"Condition when this rule applies"`
-	Verify          string             `json:"verify,omitempty" jsonschema:"Optional context-isolated falsification probe for independent reviewers/verifiers"`
+	Verify          string             `json:"verify" jsonschema:"Observable check of the engineering invariant against code, tests, or runtime behavior"`
 	Watch           []string           `json:"watch,omitempty" jsonschema:"1-8 word-prefix probes for post-rule recurrence tracking"`
 	Evidence        []insight.Evidence `json:"evidence" jsonschema:"1-50 message references in this project (>=1 human user request, or >=1 citation with concrete reproduction proof)"`
 	Counterexamples []insight.Evidence `json:"counterexamples,omitempty" jsonschema:"Optional opposing or boundary message references in this project (total citations <= 50)"`
@@ -822,7 +819,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		return nil, errors.New("supply users or configure a default user via 'retrospect insight init --user <handle>'")
 	}
 
-	register(s, "mount_insights", "Assemble active (non-mechanized) operator insights (taste + traits + current project).", func(q mcpMountQuery) (any, error) {
+	register(s, "mount_insights", "Assemble active (non-mechanized) engineering judgments (global + traits + current project).", func(q mcpMountQuery) (any, error) {
 		users, err := resolveUsers(q.Users)
 		if err != nil {
 			return nil, err
@@ -857,7 +854,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		}, nil
 	})
 
-	register(s, "search_insights", "Search distilled operator insights by user, scope, topic, state, or text.", func(q mcpSearchInsightsQuery) (any, error) {
+	register(s, "search_insights", "Search distilled engineering judgments by user, scope, topic, state, or text.", func(q mcpSearchInsightsQuery) (any, error) {
 		users, err := resolveUsers(q.Users)
 		if err != nil {
 			return nil, err
@@ -876,7 +873,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		return map[string]any{"items": cards}, nil
 	})
 
-	register(s, "propose_insight", "With consent, stage a distilled insight candidate citing >=1 human user request in this project.", func(in mcpProposeInsightInput) (any, error) {
+	register(s, "propose_insight", "With consent, stage an evidence-backed engineering invariant. Exclude chat preferences, agent settings and one-off instructions.", func(in mcpProposeInsightInput) (any, error) {
 		if defaultUser == "" {
 			return nil, errors.New("configure --user on 'retrospect mcp' or run 'retrospect insight init --user <handle>' first")
 		}
@@ -896,6 +893,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 			Topic:           topic,
 			ID:              in.ID,
 			Title:           in.Title,
+			Impact:          in.Impact,
 			Rule:            in.Rule,
 			Rejected:        in.Rejected,
 			Trigger:         in.Trigger,
@@ -911,11 +909,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		if defaultUser == "" {
 			return nil, errors.New("configure --user on 'retrospect mcp' or run 'retrospect insight init --user <handle>' first")
 		}
-		cards, err := v.List(insight.ListFilter{Users: []string{defaultUser}, States: []string{insight.StateActive}})
-		if err != nil {
-			return nil, err
-		}
-		items, err := insight.CheckRecurrence(db, []string{project}, cards)
+		items, err := v.CheckRecurrence(db, []string{project}, []string{defaultUser}, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -225,11 +225,7 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 		}
 	}
 
-	bundle, err := v.Mount(MountOptions{Users: cleanEval})
-	if err != nil {
-		return TelemetrySnapshot{}, err
-	}
-	recur, err := CheckRecurrenceMapped(db, opts.Projects, bundle.Cards, opts.CanonicalMap)
+	recur, err := v.CheckRecurrence(db, opts.Projects, cleanEval, opts.CanonicalMap)
 	if err != nil {
 		return TelemetrySnapshot{}, err
 	}
@@ -443,10 +439,14 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	if err != nil {
 		return OrgReport{}, err
 	}
+	// Snapshots may outlive a removed or reclassified rule. Resolve their
+	// references against current engineering judgments, not snapshot prose.
+	activeTitles := make(map[string]string)
 	for _, c := range allCards {
 		isOrg := c.User == org
 		switch c.State {
 		case StateActive:
+			activeTitles[c.Scope+":"+c.Topic+"#"+c.ID] = c.Title
 			if isOrg {
 				counts.OrgActiveRules++
 			} else {
@@ -514,10 +514,14 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		}
 
 		for _, r := range snap.Recurrence {
+			title, active := activeTitles[r.Ref]
+			if !active {
+				continue
+			}
 			ra := byRule[r.Ref]
 			if ra == nil {
 				ra = &ruleAgg{
-					rec:      OrgRuleRecurrence{Ref: r.Ref, Title: r.Title},
+					rec:      OrgRuleRecurrence{Ref: r.Ref, Title: title},
 					members:  map[string]bool{},
 					projects: map[string]bool{},
 				}

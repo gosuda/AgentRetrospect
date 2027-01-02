@@ -1,4 +1,4 @@
-// Package insight manages a Git-backed, user-scoped vault of distilled operator judgments,
+// Package insight manages a Git-backed vault of engineering judgments by owner,
 // syncs active rules to host configurations, measures post-rule recurrence against Store,
 // and retires mechanized rules from prompt budgets.
 package insight
@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	ScopeTaste   = "taste"
+	ScopeGlobal  = "global"
 	ScopeTrait   = "trait"
 	ScopeProject = "project"
 
@@ -30,8 +30,8 @@ const (
 	RoleImplementer = "implementer"
 	RoleVerifier    = "verifier"
 
-	MaxCardsPerTopic    = 20
-	MaxActiveTasteCards = 12
+	MaxCardsPerTopic     = 20
+	MaxActiveGlobalCards = 12
 )
 
 func ValidRole(role string) bool {
@@ -206,20 +206,20 @@ func CanonicalProject(raw string) string {
 
 func scopeDir(scope string) (string, error) {
 	switch scope {
-	case ScopeTaste:
-		return "taste", nil
+	case ScopeGlobal:
+		return "global", nil
 	case ScopeTrait:
 		return "traits", nil
 	case ScopeProject:
 		return "projects", nil
 	default:
-		return "", errors.New("scope must be taste, trait or project")
+		return "", errors.New("scope must be global, trait or project")
 	}
 }
 
 func scopeOrder(scope string) int {
 	switch scope {
-	case ScopeTaste:
+	case ScopeGlobal:
 		return 0
 	case ScopeTrait:
 		return 1
@@ -250,25 +250,53 @@ func (e Evidence) sameCitation(other Evidence) bool {
 		e.ID == other.ID
 }
 
-// Card is one distilled operator judgment tracked across its closed-loop lifecycle:
+// Card is one engineering judgment tracked across its closed-loop lifecycle:
 // candidate -> active (injected into prompts) -> mechanized (enforced by lint/test, retired from prompts).
-// Verify holds an optional context-isolated falsification probe for independent reviewers/verifiers.
+// Impact names the engineering concern; Verify describes how to falsify the invariant.
 type Card struct {
 	User            string     `json:"user,omitempty"`
 	Scope           string     `json:"scope"`
 	Topic           string     `json:"topic"`
 	ID              string     `json:"id"`
 	Title           string     `json:"title"`
+	Impact          string     `json:"impact"`
 	Rule            string     `json:"rule"`
 	Rejected        string     `json:"rejected"`
 	Trigger         string     `json:"trigger"`
-	Verify          string     `json:"verify,omitempty"`
+	Verify          string     `json:"verify"`
 	State           string     `json:"state,omitempty"`
 	AppliedAt       string     `json:"applied_at,omitempty"`
 	Watch           []string   `json:"watch,omitempty"`
 	EnforcedBy      string     `json:"enforced_by,omitempty"`
 	Evidence        []Evidence `json:"evidence"`
 	Counterexamples []Evidence `json:"counterexamples,omitempty"`
+}
+
+// Scope determines where a judgment applies, never whether it qualifies.
+// Reject direct chat instructions even when mislabeled as an engineering concern.
+// Do not ban language names, Markdown, or response formats in product contracts.
+var chatDirective = regexp.MustCompile(`(?i)(?:^|[.!?;:]\s+)(?:please\s+|always\s+|only\s+|항상\s*|반드시\s*)*(?:` +
+	`(?:reply|respond|answer)\s+(?:(?:in|using)\s+(?:korean|english|markdown)\b|briefly|concisely)|` +
+	`keep (?:your |all )?(?:answers|replies|responses) (?:short|brief|concise)|` +
+	`use (?:a \w+ tone|markdown for (?:answers|replies|responses))|` +
+	`(?:[가-힣]+어|한글|국문|영문|마크다운|존댓말|반말)(?:만)?(?:으)?로\s*(?:답변|대답|응답)|` +
+	`(?:답변|대답|응답)(?:은|는|을|를)?\s*(?:항상\s*)?(?:[가-힣]+어로|한글로|간결하게|짧게|마크다운으로))`)
+
+func (c *Card) validateJudgment() error {
+	switch c.Impact {
+	case "correctness", "reliability", "security", "performance", "maintainability", "verification":
+	default:
+		return errors.New("impact must be correctness, reliability, security, performance, maintainability or verification")
+	}
+	if strings.TrimSpace(c.Verify) == "" {
+		return errors.New("verify must describe an observable engineering check")
+	}
+	for _, text := range []string{c.Title, c.Rule, c.Trigger, c.Verify, c.Rejected} {
+		if chatDirective.MatchString(strings.TrimSpace(text)) {
+			return errors.New("conversation preferences are not engineering judgments")
+		}
+	}
+	return nil
 }
 
 func cleanLine(s string, maxBytes int, field string) (string, error) {
@@ -336,12 +364,11 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	if c.Trigger, err = cleanLine(c.Trigger, 2048, "trigger"); err != nil {
 		return Card{}, err
 	}
-	if strings.TrimSpace(c.Verify) != "" {
-		if c.Verify, err = cleanLine(c.Verify, 2048, "verify"); err != nil {
-			return Card{}, err
-		}
-	} else {
-		c.Verify = ""
+	if c.Verify, err = cleanLine(c.Verify, 2048, "verify"); err != nil {
+		return Card{}, err
+	}
+	if err := c.validateJudgment(); err != nil {
+		return Card{}, err
 	}
 
 	state := targetState

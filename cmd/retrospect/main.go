@@ -41,7 +41,7 @@ const help = `retrospect: explore local conversation history and distill enginee
   mcp --project ID [--user HANDLE] [--insights-dir PATH]
                                       serve project evidence and insight tools on stdio
   insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize|telemetry|org-report ...
-                                      manage user-scoped distilled insights (<user>/{taste,traits,projects,telemetry})
+                                      manage user-scoped distilled insights (<user>/{global,traits,projects,telemetry})
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open

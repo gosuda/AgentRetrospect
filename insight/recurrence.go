@@ -26,15 +26,13 @@ type RuleRecurrence struct {
 	Recommendation string   `json:"recommendation,omitempty"`
 }
 
-// CheckRecurrence measures pre-rule (< AppliedAt) vs. post-rule (>= AppliedAt) user correction rates
-// directly in-process against Store without spawning subprocesses.
-func CheckRecurrence(db store.Store, projects []string, cards []Card) ([]RuleRecurrence, error) {
-	return CheckRecurrenceMapped(db, projects, cards, nil)
-}
-
-// CheckRecurrenceMapped behaves like CheckRecurrence while accepting optional local-to-canonical
-// project mappings (for example from Git remotes or worktrees) so RuleRecurrence never leaks local paths.
-func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, canonicalMap map[string]string) ([]RuleRecurrence, error) {
+// CheckRecurrence evaluates all three scopes. Unlike a prompt mount, a report
+// can span multiple projects; selectCardProjects limits each project rule.
+func (v Vault) CheckRecurrence(db store.Store, projects, users []string, canonicalMap map[string]string) ([]RuleRecurrence, error) {
+	cards, err := v.List(ListFilter{Users: users, States: []string{StateActive, StateMechanized}})
+	if err != nil {
+		return nil, err
+	}
 	out := []RuleRecurrence{}
 
 	localProjects, slugMap, canonOf, err := discoverStoreProjects(db, canonicalMap)
@@ -49,8 +47,15 @@ func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, cano
 		parsedWatches []store.WordQuery
 	}
 	var plans []activeCardPlan
+	seen := make(map[[3]string]bool)
 	var neededProjects []string
 	for _, c := range cards {
+		// Match mount precedence: a mechanized organization rule hides member copies.
+		key := [3]string{c.Scope, c.Topic, c.ID}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		if c.State != StateActive || len(c.Watch) == 0 || c.AppliedAt == "" {
 			continue
 		}

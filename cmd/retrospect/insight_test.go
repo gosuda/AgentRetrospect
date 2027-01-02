@@ -17,7 +17,7 @@ import (
 func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	home := t.TempDir()
 	vaultDir := filepath.Join(t.TempDir(), "retrospect-insights")
-	ruleFile := filepath.Join(t.TempDir(), "rules", "gosunuts-taste.md")
+	ruleFile := filepath.Join(t.TempDir(), "rules", "gosunuts-global.md")
 	t.Setenv("RETROSPECT_HOME", home)
 
 	if err := os.MkdirAll(filepath.Join(vaultDir, ".git"), 0755); err != nil {
@@ -36,8 +36,8 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 
 	// Assistant-only and synthetic review echo turns must be rejected.
 	for _, bad := range []string{
-		`{"items":[{"scope":"taste","topic":"architecture","id":"bad-1","title":"T","rule":"R","rejected":"X","trigger":"W","evidence":[{"source":"agy","session_id":"s1","turn_id":"t2","event_id":"a1"}]}]}`,
-		`{"items":[{"scope":"taste","topic":"architecture","id":"bad-2","title":"T","rule":"R","rejected":"X","trigger":"W","evidence":[{"source":"agy","session_id":"s1","turn_id":"t3","event_id":"u_bot"}]}]}`,
+		`{"items":[{"scope":"global","topic":"architecture","id":"bad-1","title":"T","rule":"R","rejected":"X","trigger":"W","impact":"verification","verify":"Run the consumer test.","evidence":[{"source":"agy","session_id":"s1","turn_id":"t2","event_id":"a1"}]}]}`,
+		`{"items":[{"scope":"global","topic":"architecture","id":"bad-2","title":"T","rule":"R","rejected":"X","trigger":"W","impact":"verification","verify":"Run the consumer test.","evidence":[{"source":"agy","session_id":"s1","turn_id":"t3","event_id":"u_bot"}]}]}`,
 	} {
 		if err := run(context.Background(), []string{"insight", "upsert", "--project", "mpc-node", "--stage"}, strings.NewReader(bad), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
 			t.Fatalf("accepted non-human or synthetic review evidence: %s", bad)
@@ -45,11 +45,11 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	}
 
 	// Upsert active rule at 02:00:00Z with watch probes and sync to host rule file.
-	const goodBatch = `{"items":[{"scope":"taste","topic":"architecture","id":"no-wrappers","title":"Delete pass-through wrappers","rule":"Migrate callers directly and delete pass-through wrappers.","rejected":"Introducing forwarding wrappers that own no state.","trigger":"Refactoring internal interfaces or helpers.","applied_at":"2027-01-01T02:00:00Z","watch":["래퍼* 없애*","wrapper* delete*"],"evidence":[{"source":"agy","session_id":"s1","turn_id":"t2","event_id":"u1"}]}]}`
+	const goodBatch = `{"items":[{"scope":"global","topic":"architecture","id":"no-wrappers","title":"Delete pass-through wrappers","rule":"Migrate callers directly and delete pass-through wrappers.","rejected":"Introducing forwarding wrappers that own no state.","trigger":"Refactoring internal interfaces or helpers.","impact":"maintainability","verify":"Trace callers for redundant forwarding.","applied_at":"2027-01-01T02:00:00Z","watch":["래퍼* 없애*","wrapper* delete*"],"evidence":[{"source":"agy","session_id":"s1","turn_id":"t2","event_id":"u1"}]}]}`
 	invoke(t, goodBatch, "insight", "upsert", "--project", "mpc-node")
 	invoke(t, "", "insight", "sync")
 	synced, err := os.ReadFile(ruleFile)
-	if err != nil || !strings.Contains(string(synced), "[taste:architecture#no-wrappers]") {
+	if err != nil || !strings.Contains(string(synced), "[global:architecture#no-wrappers]") {
 		t.Fatalf("expected synced rule file, got: %s (%v)", string(synced), err)
 	}
 
@@ -99,7 +99,7 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	}
 
 	// Mechanize into an executable check -> retired from synced prompt file.
-	invoke(t, "", "insight", "mechanize", "--ref", "taste:architecture#no-wrappers", "--by", "mpc-node/layer_dag_test.go")
+	invoke(t, "", "insight", "mechanize", "--ref", "global:architecture#no-wrappers", "--by", "mpc-node/layer_dag_test.go")
 	invoke(t, "", "insight", "sync")
 	if _, err := os.Stat(ruleFile); !os.IsNotExist(err) {
 		t.Fatal("expected synced prompt file removal once sole rule was mechanized")
@@ -133,9 +133,9 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 {"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\AppData\\Local\\Temp","session_id":"stmp","turn_id":"t1","event_id":"u1","timestamp":"2027-01-02T02:00:00Z","type":"user_message","content":"scratch run"}`
 	invoke(t, aliceStream, "import", "--source", "codex", "--format", "jsonl")
 
-	const cardJSON = `{"items":[{"scope":"taste","topic":"architecture","id":"no-wrappers","title":"Delete pass-through wrappers","rule":"Delete pass-through wrappers at call sites.","rejected":"Stateless forwarding helpers.","trigger":"Refactoring Go packages.","applied_at":"2027-01-01T12:00:00Z","watch":["래퍼* 없애*"],"evidence":[{"project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","source":"codex","session_id":"s1","turn_id":"t1","event_id":"u1"}]}]}`
+	const cardJSON = `{"items":[{"scope":"global","topic":"architecture","id":"no-wrappers","title":"Delete pass-through wrappers","rule":"Delete pass-through wrappers at call sites.","rejected":"Stateless forwarding helpers.","trigger":"Refactoring Go packages.","impact":"maintainability","verify":"Check that the state owner is reachable directly.","applied_at":"2027-01-01T12:00:00Z","watch":["래퍼* 없애*"],"evidence":[{"project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","source":"codex","session_id":"s1","turn_id":"t1","event_id":"u1"}]}]}`
 	invoke(t, cardJSON, "insight", "upsert", "--user", "alice", "--dir", vaultDir)
-	invoke(t, "", "insight", "promote", "--from-user", "alice", "--to-user", "gosuda", "--dir", vaultDir, "--from", "taste:architecture#no-wrappers")
+	invoke(t, "", "insight", "promote", "--from-user", "alice", "--to-user", "gosuda", "--dir", vaultDir, "--from", "global:architecture#no-wrappers")
 
 	invoke(t, "", "insight", "telemetry", "--user", "alice", "--dir", vaultDir, "--snapshot", "2027-w01")
 	persistedAlice, err := os.ReadFile(filepath.Join(vaultDir, "alice", "telemetry", "2027-w01.json"))
@@ -179,6 +179,56 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 	}
 }
 
+func TestProjectAndGlobalJudgmentsStayScoped(t *testing.T) {
+	t.Setenv("RETROSPECT_HOME", t.TempDir())
+	dir := t.TempDir()
+	invoke(t, "", "enable", "codex")
+	invoke(t, "", "insight", "init", "--user", "alice", "--dir", dir)
+	const events = `{"schema_version":1,"source":"codex","project_id":"app","session_id":"a","turn_id":"t","event_id":"u","timestamp":"2027-01-01T00:00:00Z","type":"user_message","content":"Preserve explicit options"}
+{"schema_version":1,"source":"codex","project_id":"app","session_id":"b","turn_id":"t","event_id":"u","timestamp":"2027-01-03T00:00:00Z","type":"user_message","content":"Preserve explicit options"}
+{"schema_version":1,"source":"codex","project_id":"other","session_id":"c","turn_id":"t","event_id":"u","timestamp":"2027-01-03T00:00:00Z","type":"user_message","content":"Preserve explicit options"}`
+	invoke(t, events, "import", "--source", "codex", "--format", "jsonl")
+	const local = `{"scope":"project","topic":"app","id":"options","title":"Keep explicit values","impact":"correctness","rule":"Keep explicit options when applying defaults.","rejected":"Resetting supplied flags.","trigger":"Merging options.","verify":"Test explicit false with default true.","watch":["explicit options"],"applied_at":"2027-01-02T00:00:00Z","evidence":[{"source":"codex","session_id":"a","turn_id":"t","event_id":"u"}]}`
+	bad := strings.Replace(local, "Keep explicit options when applying defaults.", "한국어로 응답", 1)
+	if err := run(t.Context(), []string{"insight", "upsert", "--project", "app"}, strings.NewReader(`{"items":[`+bad+`]}`), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("accepted a chat instruction with valid evidence")
+	}
+	global := strings.Replace(local, `"project","topic":"app"`, `"global","topic":"config"`, 1)
+	invoke(t, `{"items":[`+global+`,`+local+`]}`, "insight", "upsert", "--project", "app")
+	for _, project := range []string{"app", "other"} {
+		body := invoke(t, "", "insight", "mount", "--project", project)
+		if !strings.Contains(body, "global:config#options") || strings.Contains(body, "project:app#options") != (project == "app") {
+			t.Fatalf("wrong scope for %s: %s", project, body)
+		}
+	}
+	var check struct {
+		Items []insight.RuleRecurrence `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "check")), &check); err != nil || len(check.Items) != 2 {
+		t.Fatal(check, err)
+	}
+	for _, r := range check.Items {
+		if r.PostHits != map[string]int{"global:config#options": 2, "project:app#options": 1}[r.Ref] {
+			t.Fatalf("unexpected cross-project recurrence: %+v", r)
+		}
+	}
+	invoke(t, "", "insight", "telemetry", "--snapshot", "baseline")
+	// An old snapshot still references the project rule after its classification is removed.
+	path := filepath.Join(dir, "alice", "projects", "app.md")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.Replace(body, []byte("- **Impact**: correctness\n"), nil, 1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var report insight.OrgReport
+	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "org-report", "--dir", dir, "--format", "json")), &report); err != nil ||
+		len(report.RuleHealth) != 1 || report.RuleHealth[0].Ref != "global:config#options" || report.Counts.MemberActiveRules != 1 {
+		t.Fatalf("stale recurrence survived reclassification: %+v (%v)", report, err)
+	}
+}
+
 func TestContextIsolatedVerifierRoleAndReproducedProofLoop(t *testing.T) {
 	home := t.TempDir()
 	vaultDir := filepath.Join(t.TempDir(), "verifier-insights")
@@ -194,13 +244,13 @@ func TestContextIsolatedVerifierRoleAndReproducedProofLoop(t *testing.T) {
 	invoke(t, stream, "import", "--source", "codex", "--format", "jsonl")
 
 	// 1. Unverified review dump WITHOUT reproduction proof MUST still be rejected.
-	const unverifiedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review"}]}]}`
+	const unverifiedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","impact":"correctness","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review"}]}]}`
 	if err := run(context.Background(), []string{"insight", "upsert", "--user", "gosuda", "--dir", vaultDir}, strings.NewReader(unverifiedReview), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
 		t.Fatal("accepted unverified synthetic review dump without reproduction proof")
 	}
 
 	// 2. Reproduced verifier catch WITH concrete proof + disproved false positive in counterexamples succeeds.
-	const reproducedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review","proof":"go test ./config -run TestPrivateDiscoveryPreservesExplicitInbound (#921)"}],"counterexamples":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t2","event_id":"a_fp","proof":"disproved: bound listener address owns OS port assignment"}]}]}`
+	const reproducedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","impact":"correctness","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review","proof":"go test ./config -run TestPrivateDiscoveryPreservesExplicitInbound (#921)"}],"counterexamples":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t2","event_id":"a_fp","proof":"disproved: bound listener address owns OS port assignment"}]}]}`
 	invoke(t, reproducedReview, "insight", "upsert", "--user", "gosuda", "--dir", vaultDir)
 
 	// 3. Implementer mount vs. Context-isolated Verifier mount.
