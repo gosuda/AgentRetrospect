@@ -1,8 +1,0 @@
-{"type":"system","subtype":"init","session_id":"cursor-cli","cwd":"/work"}
-{"type":"user","session_id":"cursor-cli","timestamp_ms":1784841600000,"message":{"role":"user","content":[{"type":"text","text":"Use pnpm instead of npm"}]}}
-{"type":"assistant","session_id":"cursor-cli","timestamp_ms":1784841600000,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","input":{"text":"private"}},{"type":"text","text":"Done password=fixtureCanary"}]}}
-{"type":"tool_call","result":"private"}
-{"type":"user","session_id":"cursor-cli","timestamp_ms":1784841600000,"message":{"role":"user","content":[{"type":"tool_result","content":"private"}]}}
-{"type":"result","result":"private"}
-{"type":"user","session_id":"cursor-cli","timestamp_ms":1784841600000,"message":{"role":"user","content":[{"type":"text","text":"Use pnpm instead of npm"}]}}
-{"type":"assistant","session_id":"cursor-cli","timestamp_ms":1784841600000,"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
