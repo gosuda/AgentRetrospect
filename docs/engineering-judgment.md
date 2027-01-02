@@ -1,6 +1,6 @@
 # Delegating engineering judgment to coding agents
 
-The [interaction retrospective](../gosunuts/2026-12-28.md) raised a question: when a developer keeps asking for simpler code, are they asking for fewer functions, clearer ownership or something else? A repeated phrase alone cannot decide that. Look for the case where they chose to keep an abstraction.
+The [interaction retrospective](../artifacts/2026-12-28.md) raised a question: when a developer keeps asking for simpler code, are they asking for fewer functions, clearer ownership or something else? A repeated phrase alone cannot decide that. Look for the case where they chose to keep an abstraction.
 
 **Give the agent the outcome, the context and the authority boundary.** Leave room to choose the method. A useful answer may be an explanation rather than a change to the way anyone works. The examples here are options, not a policy or a checklist.
 
