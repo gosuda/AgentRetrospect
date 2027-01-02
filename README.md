@@ -69,6 +69,25 @@ Instead of isolated keyword hits, `context` returns the turn neighborhood (`prio
 }
 ```
 
+### One-time personal automation
+
+From a trusted `github.com/gosuda` checkout, with Git, authenticated `gh`, and authenticated Codex CLI on PATH:
+
+```sh
+retrospect join gosuda
+retrospect automation status
+```
+
+Choose sources, confirm Codex processing and optionally allow publishing aggregate counts. To enroll several standalone repositories, pass `--workspace DIR` for each. Add `--trait go` only if it applies to all selected checkouts. Reconfigure with `retrospect leave gosuda` then join again. Leaving stops the timer and disables sources enabled by join; it preserves evidence, local reports, rules and installed skills. `--manual` skips timer registration; `retrospect automation tick` runs one cycle.
+
+- The per-user task runs every five minutes while logged in (Windows Task Scheduler, macOS LaunchAgent or Linux systemd user timer). No agent-specific hooks are required. A cycle without new events is the idle signal, not proof a session ended. Check `failed_steps` in status and run a manual tick for diagnostics.
+- Collection accepts only selected sources and matching canonical repository IDs. On the first cycle and daily, refresh organization rules from `gosuda/0` and update managed home and checkout files. This can produce working-tree changes. Personal global rules stay in home files.
+- After activity settles, Codex can receive up to 48 human follow-ups per repository from the past 30 days. Local CLI does **not** mean offline inference. Proposals require citations across sessions and stay staged. Inspect with `retrospect insight list --staged --user LOGIN --dir ~/.agents/insights` and approve specific IDs with `retrospect insight review --accept ID --user LOGIN --dir ~/.agents/insights`. Never approve response language, tone or agent settings as engineering rules.
+- Independently check up to 100 open non-fork PRs authored by the signed-in account per repository. Each new head uses a fresh ephemeral Codex run on a pinned diff and partial head sources, not the implementation chat. Private reports: `<RETROSPECT_HOME>/reviews/gosuda/<repo>/<number>-<head>.md`. No checkout, test execution, GitHub review, approval or merge. Oversized diffs fail explicitly.
+- Publishing is off unless approved. Opting in submits `latest` aggregates across recorded sources for enrolled projects at most daily when pending, not transcripts or cards. This is a landing request, not confirmation of landing.
+
+### Manual operation
+
 `sync` refreshes organization judgments without a monorepo checkout. Only personal `global` judgments go to home instruction files. Use `--workspace` in an organization Git checkout to apply organization rules there. Add `--trait` for a specific technology. `--offline` uses the local vault. `--dry-run` previews local changes without fetching or scanning.
 
 Collection and publication are separate opt-ins. `scan` and `sync` import only enabled sources; `scan --enable-detected` opts into all detected sources unless narrowed with `--source`. WebJjonku audit records are tool activity, not human requests. Each `--project` selects an exact ID. Only `--publish` submits a snapshot to `gosuda/1`, never the member vault. A snapshot name is a label, not a time filter.

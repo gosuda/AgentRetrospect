@@ -48,6 +48,7 @@ type scanOptions struct {
 	HomeDir        string
 	ConfigDir      string
 	Sources        []string
+	Projects       []string
 	EnableDetected bool
 	Force          bool
 }
@@ -268,6 +269,10 @@ func runLocalScan(ctx context.Context, db store.Store, opts scanOptions) (ScanRe
 	}
 
 	stateFile := scanStatePath(db)
+	if len(opts.Projects) > 0 {
+		// A scoped scan must never mark other projects imported for a manual scan.
+		stateFile = filepath.Join(filepath.Dir(db.DatabasePath()), "joined_scan.json")
+	}
 	cache := loadScanState(stateFile)
 	canonCache := map[string]string{}
 	resolveWS := func(ws string) string {
@@ -316,7 +321,7 @@ func runLocalScan(ctx context.Context, db store.Store, opts scanOptions) (ScanRe
 				}
 			}
 			sum.Files++
-			counts, ok := importDiscoveredFile(db, src, path, resolveWS)
+			counts, ok := importDiscoveredFile(db, src, path, resolveWS, opts.Projects)
 			if !ok {
 				sum.Errors++
 				continue
@@ -339,7 +344,7 @@ func runLocalScan(ctx context.Context, db store.Store, opts scanOptions) (ScanRe
 	return res, nil
 }
 
-func importDiscoveredFile(db store.Store, source, path string, resolveWS func(string) string) (store.Counts, bool) {
+func importDiscoveredFile(db store.Store, source, path string, resolveWS func(string) string, projects []string) (store.Counts, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return store.Counts{}, false
@@ -363,6 +368,9 @@ func importDiscoveredFile(db store.Store, source, path string, resolveWS func(st
 					}
 				}
 			}
+		}
+		if len(projects) > 0 && !slices.Contains(projects, e.Project) {
+			return nil
 		}
 		events = append(events, e)
 		return nil

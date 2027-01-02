@@ -23,6 +23,9 @@ import (
 
 const help = `retrospect: explore local conversation history and distill engineering judgment
 
+  join gosuda [--workspace DIR]      choose sources, consent and install personal automation
+  automation status|tick              inspect or run the joined workflow
+  leave gosuda                        stop automation without deleting local evidence
   scan [--enable-detected]            auto-discover and incrementally import local coding-agent logs
   sync [--workspace DIR] [--offline]  refresh rules; telemetry publication requires --project ID --publish
   enable SOURCE | disable SOURCE      opt in or stop collection
@@ -93,6 +96,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	}
 	if args[0] == "skill" {
 		return skillCommand(args[1:], in, out, diagnostics)
+	}
+	if args[0] == "join" || args[0] == "automation" || args[0] == "leave" {
+		return automationCommand(ctx, args, in, out, diagnostics)
 	}
 	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
 	if err != nil {
