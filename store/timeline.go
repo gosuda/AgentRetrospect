@@ -101,3 +101,32 @@ func (s Store) scanTimeline(project string, from, until time.Time, visit func(*p
 		return nil
 	})
 }
+
+// ScanProjectsEvents streams stored events across multiple projects in a single read-only
+// Pebble snapshot without acquiring write locks or reopening the database per project.
+func (s Store) ScanProjectsEvents(projects []string, from, until time.Time, visit func(project string, e action.Event) error) error {
+	if len(projects) == 0 {
+		return nil
+	}
+	return s.view(func(db *pebble.DB) error {
+		for _, project := range projects {
+			if project == "" {
+				continue
+			}
+			err := scan(db, []string{"event", project}, func(_, v []byte) error {
+				var row record
+				if json.Unmarshal(v, &row) != nil {
+					return errors.New("invalid stored event")
+				}
+				if (!from.IsZero() && row.Time.Before(from)) || (!until.IsZero() && !row.Time.Before(until)) {
+					return nil
+				}
+				return visit(project, row.Event)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

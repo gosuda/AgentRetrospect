@@ -152,6 +152,7 @@ func (v Vault) Init(user string) (InitResult, error) {
 		{user, "taste"},
 		{user, "traits"},
 		{user, "projects"},
+		{user, "telemetry"},
 		{user, ".staging"},
 	} {
 		dir, err := v.confine(sub...)
@@ -727,17 +728,27 @@ func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 
 	var active []Card
 	mechanized := 0
+	seenRef := map[[3]string]bool{}
 	collect := func(sc string, topics []string) error {
-		cards, err := v.List(ListFilter{Users: users, Scopes: []string{sc}, Topics: topics})
-		if err != nil {
-			return err
-		}
-		for _, c := range cards {
-			switch c.State {
-			case StateActive:
-				active = append(active, c)
-			case StateMechanized:
-				mechanized++
+		for _, u := range users {
+			cards, err := v.List(ListFilter{Users: []string{u}, Scopes: []string{sc}, Topics: topics})
+			if err != nil {
+				return err
+			}
+			for _, c := range cards {
+				key := [3]string{c.Scope, c.Topic, c.ID}
+				switch c.State {
+				case StateActive:
+					if !seenRef[key] {
+						seenRef[key] = true
+						active = append(active, c)
+					}
+				case StateMechanized:
+					if !seenRef[key] {
+						seenRef[key] = true
+						mechanized++
+					}
+				}
 			}
 		}
 		return nil
@@ -970,56 +981,159 @@ func ParseDestination(dest, fallbackID string) (scope, topic, id string, err err
 	return scope, topic, id, nil
 }
 
+type CandidateOptions struct {
+	Users []string
+	Org   string
+}
+
 type PromotionCandidate struct {
+	User             string   `json:"user,omitempty"`
 	Ref              string   `json:"ref"`
 	Title            string   `json:"title"`
+	DistinctUsers    []string `json:"distinct_users,omitempty"`
 	DistinctProjects []string `json:"distinct_projects"`
 	DistinctSessions int      `json:"distinct_sessions"`
+	SuggestedUser    string   `json:"suggested_user,omitempty"`
 	SuggestedScope   string   `json:"suggested_scope"`
 }
 
-func (v Vault) PromotionCandidates(user string) ([]PromotionCandidate, error) {
-	if !ValidSlug(user) {
-		return nil, errors.New("supply a valid --user handle")
+func (v Vault) PromotionCandidates(opts CandidateOptions) ([]PromotionCandidate, error) {
+	if opts.Org != "" && !ValidSlug(opts.Org) {
+		return nil, errors.New("invalid --org handle")
 	}
-	cards, err := v.List(ListFilter{Users: []string{user}, Scopes: []string{ScopeProject, ScopeTrait}, States: []string{StateActive}})
+	users, err := v.resolveUsers(opts.Users)
 	if err != nil {
 		return nil, err
 	}
 	out := []PromotionCandidate{}
-	for _, c := range cards {
-		var projects []string
-		sessions := map[[3]string]bool{}
-		for _, ev := range c.Evidence {
-			if ev.Project != "" && !slices.Contains(projects, ev.Project) {
-				projects = append(projects, ev.Project)
-			}
-			sessions[[3]string{ev.Project, ev.Source, ev.Session}] = true
+
+	// 1. Within-user scope broadening (project -> trait -> taste).
+	for _, u := range users {
+		if opts.Org != "" && u == opts.Org {
+			continue
 		}
-		slices.Sort(projects)
-		if c.Scope == ScopeProject && (len(projects) >= 2 || len(sessions) >= 3) {
-			out = append(out, PromotionCandidate{
-				Ref:              fmt.Sprintf("%s:%s#%s", c.Scope, c.Topic, c.ID),
-				Title:            c.Title,
-				DistinctProjects: projects,
-				DistinctSessions: len(sessions),
-				SuggestedScope:   ScopeTrait,
-			})
-		} else if c.Scope == ScopeTrait && len(projects) >= 3 {
-			out = append(out, PromotionCandidate{
-				Ref:              fmt.Sprintf("%s:%s#%s", c.Scope, c.Topic, c.ID),
-				Title:            c.Title,
-				DistinctProjects: projects,
-				DistinctSessions: len(sessions),
-				SuggestedScope:   ScopeTaste,
-			})
+		cards, err := v.List(ListFilter{Users: []string{u}, Scopes: []string{ScopeProject, ScopeTrait}, States: []string{StateActive}})
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cards {
+			projects, sessCount := cardEvidenceBreadth([]Card{c})
+			if c.Scope == ScopeProject && (len(projects) >= 2 || sessCount >= 3) {
+				out = append(out, PromotionCandidate{
+					User:             u,
+					Ref:              fmt.Sprintf("%s:%s#%s", c.Scope, c.Topic, c.ID),
+					Title:            c.Title,
+					DistinctProjects: projects,
+					DistinctSessions: sessCount,
+					SuggestedUser:    u,
+					SuggestedScope:   ScopeTrait,
+				})
+			} else if c.Scope == ScopeTrait && len(projects) >= 3 {
+				out = append(out, PromotionCandidate{
+					User:             u,
+					Ref:              fmt.Sprintf("%s:%s#%s", c.Scope, c.Topic, c.ID),
+					Title:            c.Title,
+					DistinctProjects: projects,
+					DistinctSessions: sessCount,
+					SuggestedUser:    u,
+					SuggestedScope:   ScopeTaste,
+				})
+			}
 		}
 	}
+
+	// 2. Cross-member promotion into shared org namespace (e.g., <member>/* -> gosuda/*).
+	if opts.Org != "" {
+		orgCards, err := v.List(ListFilter{Users: []string{opts.Org}})
+		if err != nil {
+			return nil, err
+		}
+		orgKnown := map[[3]string]bool{}
+		for _, c := range orgCards {
+			if c.State == StateActive || c.State == StateMechanized {
+				orgKnown[[3]string{c.Scope, c.Topic, c.ID}] = true
+			}
+		}
+
+		type groupKey struct{ scope, topic, id string }
+		grouped := map[groupKey][]Card{}
+		var keys []groupKey
+		for _, u := range users {
+			if u == opts.Org {
+				continue
+			}
+			cards, err := v.List(ListFilter{Users: []string{u}, States: []string{StateActive}})
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range cards {
+				gk := groupKey{c.Scope, c.Topic, c.ID}
+				if orgKnown[[3]string{c.Scope, c.Topic, c.ID}] {
+					continue
+				}
+				if _, ok := grouped[gk]; !ok {
+					keys = append(keys, gk)
+				}
+				grouped[gk] = append(grouped[gk], c)
+			}
+		}
+		for _, gk := range keys {
+			membersCards := grouped[gk]
+			var distinctUsers []string
+			for _, c := range membersCards {
+				if !slices.Contains(distinctUsers, c.User) {
+					distinctUsers = append(distinctUsers, c.User)
+				}
+			}
+			slices.Sort(distinctUsers)
+			projects, sessCount := cardEvidenceBreadth(membersCards)
+			if len(distinctUsers) >= 2 || len(projects) >= 2 || sessCount >= 3 {
+				first := membersCards[0]
+				out = append(out, PromotionCandidate{
+					User:             first.User,
+					Ref:              fmt.Sprintf("%s:%s#%s", first.Scope, first.Topic, first.ID),
+					Title:            first.Title,
+					DistinctUsers:    distinctUsers,
+					DistinctProjects: projects,
+					DistinctSessions: sessCount,
+					SuggestedUser:    opts.Org,
+					SuggestedScope:   first.Scope,
+				})
+			}
+		}
+	}
+
 	return out, nil
+}
+
+func cardEvidenceBreadth(cards []Card) (projects []string, sessions int) {
+	sessSet := map[[3]string]bool{}
+	for _, c := range cards {
+		for _, ev := range c.Evidence {
+			cp := CanonicalProject(ev.Project)
+			if cp != "" && !slices.Contains(projects, cp) {
+				projects = append(projects, cp)
+			}
+			sessSet[[3]string{cp, ev.Source, ev.Session}] = true
+		}
+	}
+	slices.Sort(projects)
+	return projects, len(sessSet)
+}
+
+type PromoteOptions struct {
+	FromUser string
+	ToUser   string
+	FromRef  string
+	ToDest   string
+	DryRun   bool
+	Now      time.Time
 }
 
 type PromoteResult struct {
 	DryRun     bool   `json:"dry_run,omitempty"`
+	FromUser   string `json:"from_user"`
+	ToUser     string `json:"to_user"`
 	From       string `json:"from"`
 	To         string `json:"to"`
 	Action     string `json:"action"`
@@ -1027,13 +1141,25 @@ type PromoteResult struct {
 	TargetPath string `json:"target_path"`
 }
 
-func (v Vault) Promote(user, fromRef, toDest string, dryRun bool, now time.Time) (PromoteResult, error) {
-	if !ValidSlug(user) {
-		return PromoteResult{}, errors.New("supply a valid --user handle")
+func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
+	fromUser := strings.TrimSpace(opts.FromUser)
+	if !ValidSlug(fromUser) {
+		return PromoteResult{}, errors.New("supply a valid --user / --from-user handle")
 	}
-	fromScope, fromTopic, fromID, err := ParseCardRef(fromRef)
+	toUser := strings.TrimSpace(opts.ToUser)
+	if toUser == "" {
+		toUser = fromUser
+	}
+	if !ValidSlug(toUser) {
+		return PromoteResult{}, errors.New("supply a valid --to-user handle")
+	}
+	fromScope, fromTopic, fromID, err := ParseCardRef(opts.FromRef)
 	if err != nil {
 		return PromoteResult{}, fmt.Errorf("--from: %w", err)
+	}
+	toDest := strings.TrimSpace(opts.ToDest)
+	if toDest == "" && fromUser != toUser {
+		toDest = fmt.Sprintf("%s:%s#%s", fromScope, fromTopic, fromID)
 	}
 	toScope, toTopic, toID, err := ParseDestination(toDest, fromID)
 	if err != nil {
@@ -1042,31 +1168,33 @@ func (v Vault) Promote(user, fromRef, toDest string, dryRun bool, now time.Time)
 	if scopeOrder(toScope) > scopeOrder(fromScope) {
 		return PromoteResult{}, fmt.Errorf("cannot demote %s to narrower scope %s", fromScope, toScope)
 	}
-	if fromScope == toScope && fromTopic == toTopic && fromID == toID {
+	if fromUser == toUser && fromScope == toScope && fromTopic == toTopic && fromID == toID {
 		return PromoteResult{}, errors.New("source and destination are identical")
 	}
+	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 
-	srcPath, err := v.topicPath(user, fromScope, fromTopic, false)
+	srcPath, err := v.topicPath(fromUser, fromScope, fromTopic, false)
 	if err != nil {
 		return PromoteResult{}, err
 	}
-	srcCards, err := readTopicFile(srcPath, user, fromScope, fromTopic)
+	srcCards, err := readTopicFile(srcPath, fromUser, fromScope, fromTopic)
 	if err != nil {
 		return PromoteResult{}, err
 	}
 	idx := findCard(srcCards, fromID)
 	if idx < 0 {
-		return PromoteResult{}, fmt.Errorf("card %s:%s#%s not found", fromScope, fromTopic, fromID)
+		return PromoteResult{}, fmt.Errorf("card %s/%s:%s#%s not found", fromUser, fromScope, fromTopic, fromID)
 	}
 	moving := srcCards[idx]
+	moving.User = toUser
 	moving.Scope = toScope
 	moving.Topic = toTopic
 	moving.ID = toID
 
-	dstPath, err := v.topicPath(user, toScope, toTopic, false)
+	dstPath, err := v.topicPath(toUser, toScope, toTopic, false)
 	if err != nil {
 		return PromoteResult{}, err
 	}
@@ -1076,20 +1204,20 @@ func (v Vault) Promote(user, fromRef, toDest string, dryRun bool, now time.Time)
 	if sameFile {
 		dstCards = slices.Delete(slices.Clone(srcCards), idx, idx+1)
 	} else {
-		dstCards, err = readTopicFile(dstPath, user, toScope, toTopic)
+		dstCards, err = readTopicFile(dstPath, toUser, toScope, toTopic)
 		if err != nil {
 			return PromoteResult{}, err
 		}
 	}
 
-	if toScope == ScopeTaste && moving.State == StateActive && findCard(dstCards, toID) < 0 && fromScope != ScopeTaste {
-		curTaste, err := v.List(ListFilter{Users: []string{user}, Scopes: []string{ScopeTaste}, States: []string{StateActive}})
+	if toScope == ScopeTaste && moving.State == StateActive && findCard(dstCards, toID) < 0 && (fromUser != toUser || fromScope != ScopeTaste) {
+		curTaste, err := v.List(ListFilter{Users: []string{toUser}, Scopes: []string{ScopeTaste}, States: []string{StateActive}})
 		if err != nil {
 			return PromoteResult{}, err
 		}
 		if len(curTaste)+1 > MaxActiveTasteCards {
 			return PromoteResult{}, fmt.Errorf("user %q already has %d active taste rules (max %d); mechanize or merge one first",
-				user, len(curTaste), MaxActiveTasteCards)
+				toUser, len(curTaste), MaxActiveTasteCards)
 		}
 	}
 
@@ -1097,8 +1225,13 @@ func (v Vault) Promote(user, fromRef, toDest string, dryRun bool, now time.Time)
 	if err != nil {
 		return PromoteResult{}, err
 	}
-	if !dryRun {
-		if err := writeAtomic(dstPath, renderTopicFile(user, toScope, toTopic, dstCards)); err != nil {
+	if !opts.DryRun {
+		if fromUser != toUser {
+			if _, err := v.Init(toUser); err != nil {
+				return PromoteResult{}, err
+			}
+		}
+		if err := writeAtomic(dstPath, renderTopicFile(toUser, toScope, toTopic, dstCards)); err != nil {
 			return PromoteResult{}, err
 		}
 		if !sameFile {
@@ -1107,13 +1240,15 @@ func (v Vault) Promote(user, fromRef, toDest string, dryRun bool, now time.Time)
 				if err := os.Remove(srcPath); err != nil && !os.IsNotExist(err) {
 					return PromoteResult{}, err
 				}
-			} else if err := writeAtomic(srcPath, renderTopicFile(user, fromScope, fromTopic, rem)); err != nil {
+			} else if err := writeAtomic(srcPath, renderTopicFile(fromUser, fromScope, fromTopic, rem)); err != nil {
 				return PromoteResult{}, err
 			}
 		}
 	}
 	return PromoteResult{
-		DryRun:     dryRun,
+		DryRun:     opts.DryRun,
+		FromUser:   fromUser,
+		ToUser:     toUser,
 		From:       fmt.Sprintf("%s:%s#%s", fromScope, fromTopic, fromID),
 		To:         fmt.Sprintf("%s:%s#%s", toScope, toTopic, toID),
 		Action:     act,
