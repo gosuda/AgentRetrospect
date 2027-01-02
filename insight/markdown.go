@@ -21,6 +21,9 @@ func renderTopicFile(user, scope, topic string, cards []Card) []byte {
 		b.WriteString("- **Rule**: " + c.Rule + "\n")
 		b.WriteString("- **Rejected**: " + c.Rejected + "\n")
 		b.WriteString("- **Trigger**: " + c.Trigger + "\n")
+		if c.Verify != "" {
+			b.WriteString("- **Verify**: " + c.Verify + "\n")
+		}
 		state := c.State
 		if state == "" {
 			state = StateActive
@@ -48,11 +51,36 @@ func renderTopicFile(user, scope, topic string, cards []Card) []byte {
 }
 
 // Markdown renders only active (non-mechanized, non-candidate) cards for agent prompt mounting.
+// When m.Role == RoleVerifier, it emits context-isolated falsification probes (without implementer
+// framing) and false-positive counterexample counts so independent reviewers break shared assumptions.
 func (m MountBundle) Markdown() string {
 	if len(m.Cards) == 0 {
 		return ""
 	}
 	var b strings.Builder
+	if m.Role == RoleVerifier {
+		b.WriteString("# Context-Isolated Verification Probes\n")
+		var lastUser, lastScope string
+		for _, c := range m.Cards {
+			if c.User != lastUser || c.Scope != lastScope {
+				b.WriteString(fmt.Sprintf("\n## %s / %s\n", c.User, c.Scope))
+				lastUser, lastScope = c.User, c.Scope
+			}
+			b.WriteString(fmt.Sprintf("\n### [%s:%s#%s] %s\n", c.Scope, c.Topic, c.ID, c.Title))
+			b.WriteString("- **Trigger**: " + c.Trigger + "\n")
+			probe := c.Verify
+			if probe == "" {
+				probe = "Trace runtime state decisions from the artifact alone (ignoring PR narrative) and check for untested option/state combinations that violate: " + c.Rule + " (watch for: " + c.Rejected + ")"
+			}
+			b.WriteString("- **Falsify**: " + probe + "\n")
+			b.WriteString("- **Invariant**: " + c.Rule + "\n")
+			if len(c.Counterexamples) > 0 {
+				b.WriteString(fmt.Sprintf("- **False-Positive Guard**: %d recorded boundary counterexample(s); require a concrete failing reproduction path before flagging.\n", len(c.Counterexamples)))
+			}
+		}
+		return b.String()
+	}
+
 	b.WriteString("# Active Engineering Judgment\n")
 	var lastUser, lastScope string
 	for _, c := range m.Cards {
@@ -79,6 +107,9 @@ func FormatCardsMarkdown(cards []Card) string {
 		b.WriteString("- **Rule**: " + c.Rule + "\n")
 		b.WriteString("- **Rejected**: " + c.Rejected + "\n")
 		b.WriteString("- **Trigger**: " + c.Trigger + "\n")
+		if c.Verify != "" {
+			b.WriteString("- **Verify**: " + c.Verify + "\n")
+		}
 		if c.EnforcedBy != "" {
 			b.WriteString("- **Enforced-By**: " + c.EnforcedBy + "\n")
 		}
@@ -146,6 +177,9 @@ func formatEvidence(ev Evidence) string {
 		"session=" + quoteToken(ev.Session),
 		"turn=" + quoteToken(ev.Turn),
 		"event=" + quoteToken(ev.ID),
+	}
+	if ev.Proof != "" {
+		parts = append(parts, "proof="+quoteToken(ev.Proof))
 	}
 	return strings.Join(parts, " ")
 }
@@ -221,6 +255,8 @@ func parseEvidence(line string) (Evidence, error) {
 			ev.Turn = val
 		case "event":
 			ev.ID = val
+		case "proof":
+			ev.Proof = val
 		default:
 			return Evidence{}, fmt.Errorf("unknown evidence field %q", key)
 		}
@@ -290,7 +326,7 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		}
 		for _, ce := range cur.Counterexamples {
 			for _, ev := range cur.Evidence {
-				if ev == ce {
+				if ev.sameCitation(ce) {
 					return fmt.Errorf("card %q cites same message in Evidence and Counterexamples", cur.ID)
 				}
 			}
@@ -367,6 +403,8 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 			cur.Rejected = strings.TrimPrefix(line, "- **Rejected**: ")
 		case strings.HasPrefix(line, "- **Trigger**: "):
 			cur.Trigger = strings.TrimPrefix(line, "- **Trigger**: ")
+		case strings.HasPrefix(line, "- **Verify**: "):
+			cur.Verify = strings.TrimPrefix(line, "- **Verify**: ")
 		case strings.HasPrefix(line, "- **State**: "):
 			cur.State = strings.TrimSpace(strings.TrimPrefix(line, "- **State**: "))
 		case strings.HasPrefix(line, "- **Applied-At**: "):
