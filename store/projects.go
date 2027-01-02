@@ -9,6 +9,29 @@ import (
 	"github.com/gosuda/AgentRetrospect/action"
 )
 
+// PrivateMount contains routing metadata, never the member's rule text.
+type PrivateMount struct {
+	Project string
+	User    string
+	Vault   string
+	Traits  []string
+}
+
+func (s Store) SetPrivateMount(dir string, m PrivateMount) error {
+	return s.update(func(b *pebble.Batch) error {
+		return put(b, key("private-mount", dir), m)
+	})
+}
+
+func (s Store) PrivateMount(dir string) (PrivateMount, error) {
+	var m PrivateMount
+	err := s.view(func(db *pebble.DB) error {
+		_, err := get(db, key("private-mount", dir), &m)
+		return err
+	})
+	return m, err
+}
+
 type Workspace struct {
 	Project string `json:"project"`
 	Path    string `json:"path"`

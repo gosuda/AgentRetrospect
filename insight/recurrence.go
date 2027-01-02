@@ -1,6 +1,7 @@
 package insight
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"time"
@@ -9,20 +10,95 @@ import (
 	"github.com/gosuda/AgentRetrospect/store"
 )
 
+// Revision binds observations to a specific owner's approved instruction, not
+// a mutable title, watch query, or evidence list. Applied-At is the vault's
+// approval clock; only a local receipt establishes delivery to a host.
+func (c Card) Revision() string {
+	h := sha256.New()
+	for _, s := range []string{c.User, c.Scope, c.Topic, c.ID, c.AppliedAt, c.Rule, c.Trigger, c.Rejected, c.Impact, c.Verify} {
+		fmt.Fprintf(h, "%d:%s", len(s), s)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (c Card) Cites(project string, e action.Event) bool {
+	for _, list := range [][]Evidence{c.Evidence, c.Counterexamples} {
+		for _, x := range list {
+			if (x.Project == project || x.Project == e.Project) && x.Source == e.Source && x.Session == e.Session && x.ID == e.ID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type FeedbackCounts struct {
+	Corrections int      `json:"corrections"`
+	Positive    int      `json:"positive"`
+	Exceptions  int      `json:"exceptions"`
+	Unrelated   int      `json:"unrelated"`
+	Uncertain   int      `json:"uncertain"`
+	Relevant    int      `json:"relevant"`
+	Rate        *float64 `json:"rate"`
+}
+
+func (f *FeedbackCounts) add(other FeedbackCounts) {
+	f.Corrections += other.Corrections
+	f.Positive += other.Positive
+	f.Exceptions += other.Exceptions
+	f.Unrelated += other.Unrelated
+	f.Uncertain += other.Uncertain
+}
+
+func (f FeedbackCounts) summary() string {
+	if f.Rate == nil {
+		return "no sample"
+	}
+	return fmt.Sprintf("%d/%d (%.1f%%)", f.Corrections, f.Relevant, *f.Rate*100)
+}
+
+func (f *FeedbackCounts) finish() {
+	f.Relevant = f.Corrections + f.Positive
+	if f.Relevant != 0 {
+		rate := float64(f.Corrections) / float64(f.Relevant)
+		f.Rate = &rate
+	}
+}
+
+type Measurement struct {
+	Before      FeedbackCounts `json:"before"`
+	Confirmed   FeedbackCounts `json:"confirmed"`
+	Estimated   FeedbackCounts `json:"estimated"`
+	Candidates  int            `json:"watch_candidates"`
+	Undelivered int            `json:"undelivered"`
+	Verdict     string         `json:"verdict"`
+}
+
+func (m *Measurement) finish() {
+	m.Before.finish()
+	m.Confirmed.finish()
+	m.Estimated.finish()
+	switch {
+	case m.Confirmed.Relevant == 0:
+		m.Verdict = "insufficient_data"
+	case m.Confirmed.Corrections == 0:
+		m.Verdict = "holding"
+	case m.Before.Rate != nil && *m.Confirmed.Rate < *m.Before.Rate:
+		m.Verdict = "improved"
+	default:
+		m.Verdict = "recurring"
+	}
+}
+
 type RuleRecurrence struct {
-	Ref            string   `json:"ref"`
-	Title          string   `json:"title,omitempty"`
-	AppliedAt      string   `json:"applied_at"`
-	Watch          []string `json:"watch,omitempty"`
-	Projects       []string `json:"projects"`
-	PreRequests    int      `json:"pre_requests"`
-	PreHits        int      `json:"pre_hits"`
-	PreRate        float64  `json:"pre_rate"`
-	PostRequests   int      `json:"post_requests"`
-	PostHits       int      `json:"post_hits"`
-	PostRate       float64  `json:"post_rate"`
-	Verdict        string   `json:"verdict"` // insufficient_data, holding, improved, recurring
-	Recommendation string   `json:"recommendation,omitempty"`
+	Ref        string   `json:"ref"`
+	Owner      string   `json:"owner"`
+	Revision   string   `json:"revision"`
+	Title      string   `json:"title,omitempty"`
+	ApprovedAt string   `json:"approved_at"`
+	Watch      []string `json:"watch,omitempty"`
+	Projects   []string `json:"projects"`
+	Measurement
 }
 
 // CheckRecurrence evaluates all three scopes. Unlike a prompt mount, a report
@@ -76,7 +152,7 @@ func (v Vault) checkRecurrence(db store.Store, users, selected []string, slugMap
 			continue
 		}
 		seen[key] = true
-		if c.State != StateActive || len(c.Watch) == 0 || c.AppliedAt == "" {
+		if c.State != StateActive || c.AppliedAt == "" {
 			continue
 		}
 		appliedAt, err := time.Parse(time.RFC3339Nano, c.AppliedAt)
@@ -120,129 +196,111 @@ func (v Vault) checkRecurrence(db store.Store, users, selected []string, slugMap
 		return out, nil
 	}
 
-	userEventsByProj := map[string][]action.Event{}
-	if err := db.ScanProjectsEvents(neededProjects, from, until, func(proj string, e action.Event) error {
-		if store.HumanRequest(e) {
-			userEventsByProj[proj] = append(userEventsByProj[proj], e)
+	logs, err := db.FeedbackForProjects(neededProjects)
+	if err != nil {
+		return nil, err
+	}
+	// Event order in Pebble is not chronological. Select one classification
+	// per task (source/session/turn), preferring explicit evidence, then a
+	// correction over a positive note on the same turn.
+	type task struct{ project, source, session, turn string }
+	type assessment struct {
+		label                       string
+		inferred, before, delivered bool
+	}
+	tasks := make([]map[task]assessment, len(plans))
+	byProject := make(map[string][]int)
+	for i, pl := range plans {
+		c := pl.card
+		r := RuleRecurrence{Ref: c.Scope + ":" + c.Topic + "#" + c.ID, Owner: c.User, Revision: c.Revision(), Title: c.Title, ApprovedAt: c.AppliedAt, Watch: c.Watch}
+		for _, p := range pl.targets {
+			byProject[p] = append(byProject[p], i)
+			if !slices.Contains(r.Projects, canonOf[p]) {
+				r.Projects = append(r.Projects, canonOf[p])
+			}
+		}
+		out = append(out, r)
+		tasks[i] = make(map[task]assessment)
+	}
+	if err := db.ScanProjectsEvents(neededProjects, from, until, func(p string, e action.Event) error {
+		if !store.HumanRequest(e) {
+			return nil
+		}
+		key := task{p, e.Source, e.Session, e.Turn}
+		log := logs[p]
+		for _, i := range byProject[p] {
+			pl := &plans[i]
+			if pl.card.Cites(canonOf[p], e) {
+				continue
+			}
+			r := &out[i]
+			o, labeled := log.Lookup(r.Revision, e)
+			old, seen := tasks[i][key]
+			if !labeled {
+				if !seen && slices.ContainsFunc(pl.parsedWatches, func(w store.WordQuery) bool { return w.Index(e.Content) >= 0 }) {
+					tasks[i][key] = assessment{}
+				}
+				continue
+			}
+			if old.label != "" && (old.inferred != o.Inferred && !old.inferred || old.inferred == o.Inferred && feedbackPriority(old.label) >= feedbackPriority(o.Label)) {
+				continue
+			}
+			_, delivered := log.SyncedAt(e.Source, r.Revision, e.Time)
+			tasks[i][key] = assessment{o.Label, o.Inferred, e.Time.Before(pl.appliedAt), delivered}
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	for _, pl := range plans {
-		c := pl.card
-		appliedAt := pl.appliedAt
-		targetProjects := pl.targets
-
-		citedBySlug := map[[4]string]bool{}
-		citedExact := map[[4]string]bool{}
-		recordCite := func(ev Evidence) {
-			citedExact[[4]string{ev.Project, ev.Source, ev.Session, ev.ID}] = true
-			if ev.Project != "" {
-				citedBySlug[[4]string{ProjectSlug(ev.Project), ev.Source, ev.Session, ev.ID}] = true
+	for i, group := range tasks {
+		r := &out[i]
+		for _, a := range group {
+			var f *FeedbackCounts
+			switch {
+			case a.label == "":
+				r.Candidates++
+				continue
+			case a.before && !a.inferred:
+				f = &r.Before
+			case !a.delivered || a.before:
+				r.Undelivered++
+				continue
+			case a.inferred:
+				f = &r.Estimated
+			default:
+				f = &r.Confirmed
+			}
+			switch a.label {
+			case "confirmed_correction":
+				f.Corrections++
+			case "positive_confirmation":
+				f.Positive++
+			case "legitimate_exception":
+				f.Exceptions++
+			case "unrelated":
+				f.Unrelated++
+			case "uncertain":
+				f.Uncertain++
 			}
 		}
-		for _, ev := range c.Evidence {
-			recordCite(ev)
-		}
-		for _, ce := range c.Counterexamples {
-			recordCite(ce)
-		}
-		isCited := func(proj string, e action.Event) bool {
-			if citedExact[[4]string{proj, e.Source, e.Session, e.ID}] {
-				return true
-			}
-			for _, sl := range slugMap[proj] {
-				if citedBySlug[[4]string{sl, e.Source, e.Session, e.ID}] {
-					return true
-				}
-			}
-			return citedBySlug[[4]string{ProjectSlug(proj), e.Source, e.Session, e.ID}]
-		}
-
-		preReqTotal, postReqTotal := 0, 0
-		preHitSet := map[[4]string]bool{}
-		postHitSet := map[[4]string]bool{}
-
-		var reportProjects []string
-		for _, proj := range targetProjects {
-			cp := canonOf[proj]
-			if cp == "" {
-				cp = CanonicalProject(proj)
-			}
-			if cp != "" && !slices.Contains(reportProjects, cp) {
-				reportProjects = append(reportProjects, cp)
-			}
-
-			for _, e := range userEventsByProj[proj] {
-				isPre := e.Time.Before(appliedAt)
-				if isPre {
-					preReqTotal++
-				} else {
-					postReqTotal++
-				}
-				if !isPre && isCited(proj, e) {
-					continue
-				}
-				for _, pq := range pl.parsedWatches {
-					if pq.Index(e.Content) >= 0 {
-						k := [4]string{proj, e.Source, e.Session, e.ID}
-						if isPre {
-							preHitSet[k] = true
-						} else {
-							postHitSet[k] = true
-						}
-						break
-					}
-				}
-			}
-		}
-
-		preHits := len(preHitSet)
-		postHits := len(postHitSet)
-		var preRate, postRate float64
-		if preReqTotal > 0 {
-			preRate = float64(preHits) / float64(preReqTotal)
-		}
-		if postReqTotal > 0 {
-			postRate = float64(postHits) / float64(postReqTotal)
-		}
-
-		verdict := "holding"
-		rec := ""
-		switch {
-		case postReqTotal == 0:
-			verdict = "insufficient_data"
-			rec = "no post-rule requests recorded yet; keep observing before judging"
-		case postHits == 0:
-			verdict = "holding"
-		case preReqTotal > 0 && postRate < preRate:
-			verdict = "improved"
-			rec = "recurrence rate decreased but remains nonzero; sharpen Trigger/Rejected or mechanize into a lint/test"
-		default:
-			verdict = "recurring"
-			rec = "prose rule did not stop recurrence; mechanize into an executable check and run 'retrospect insight mechanize'"
-		}
-
-		ref := fmt.Sprintf("%s:%s#%s", c.Scope, c.Topic, c.ID)
-		out = append(out, RuleRecurrence{
-			Ref:            ref,
-			Title:          c.Title,
-			AppliedAt:      c.AppliedAt,
-			Watch:          c.Watch,
-			Projects:       reportProjects,
-			PreRequests:    preReqTotal,
-			PreHits:        preHits,
-			PreRate:        preRate,
-			PostRequests:   postReqTotal,
-			PostHits:       postHits,
-			PostRate:       postRate,
-			Verdict:        verdict,
-			Recommendation: rec,
-		})
+		r.finish()
 	}
 	return out, nil
+}
+
+func feedbackPriority(label string) int {
+	switch label {
+	case "confirmed_correction":
+		return 5
+	case "positive_confirmation":
+		return 4
+	case "legitimate_exception":
+		return 3
+	case "unrelated":
+		return 2
+	default:
+		return 1
+	}
 }
 
 func discoverStoreProjects(db store.Store, overrides map[string]string) (projects []string, slugs map[string][]string, canon map[string]string, err error) {

@@ -167,7 +167,7 @@ func TestMCPProjectEvidenceAndDefaultInsights(t *testing.T) {
 	}
 	a := connect("sample")
 
-	// Verify exact unified 10-tool MCP surface with zero legacy note/annotation tools.
+	// Keep legacy note/annotation tools off the MCP surface.
 	tools, err := a.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +182,7 @@ func TestMCPProjectEvidenceAndDefaultInsights(t *testing.T) {
 		"list_promotion_candidates",
 		"list_sessions",
 		"mount_insights",
+		"observe_insight",
 		"overview",
 		"propose_insight",
 		"read_turns",
@@ -575,8 +576,8 @@ func TestSingleAgentInsightRetrospectiveLifecycle(t *testing.T) {
 	if postSessions := call("list_sessions", map[string]any{"from": appliedAtStr}); !strings.Contains(postSessions, "s-post-1") || !strings.Contains(postSessions, "s-post-2") || strings.Contains(postSessions, "s-praise") {
 		t.Fatalf("from=applied_at missed exact boundary post session or leaked pre session: %s", postSessions)
 	}
-	if chkHold := call("check_insights", nil); !strings.Contains(chkHold, `"verdict":"holding"`) || !strings.Contains(chkHold, `"post_requests":2`) || !strings.Contains(chkHold, `"post_hits":0`) {
-		t.Fatalf("expected holding verdict across 2 clean post requests, got: %s", chkHold)
+	if chk := call("check_insights", nil); !strings.Contains(chk, `"verdict":"insufficient_data"`) {
+		t.Fatalf("unobserved work was treated as success: %s", chk)
 	}
 
 	// CLI report comparison with both UTC RFC3339Nano and non-UTC timezone offset representation.

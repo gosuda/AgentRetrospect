@@ -26,6 +26,9 @@ const help = `retrospect: explore local conversation history and distill enginee
   join gosuda [--workspace DIR]      choose sources, consent and install personal automation
   automation status|tick              inspect or run the joined workflow
   leave gosuda                        stop automation without deleting local evidence
+  benchmark [--file FILE]             evaluate feedback labels offline on synthetic or consented JSONL
+  reflect --project ID [--from DATE --until DATE]
+                                      review private collaboration patterns without changing rules
   scan [--enable-detected]            auto-discover and incrementally import local coding-agent logs
   sync [--workspace DIR] [--offline]  refresh rules; telemetry publication requires --project ID --publish
   enable SOURCE | disable SOURCE      opt in or stop collection
@@ -94,6 +97,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		readers["jsonl"], _ = adapter.Resolve("", "jsonl")
 		return json.NewEncoder(out).Encode(readers)
 	}
+	if args[0] == "benchmark" {
+		return feedbackBenchmark(args[1:], out, diagnostics)
+	}
 	if args[0] == "skill" {
 		return skillCommand(args[1:], in, out, diagnostics)
 	}
@@ -113,6 +119,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "reflect":
+		return reflectCommand(db, args, out, diagnostics)
 	case "scan":
 		return scanCommand(ctx, db, args, out, diagnostics)
 	case "sync":

@@ -35,6 +35,8 @@ type enrollment struct {
 	Pending       bool              `json:"pending_analysis"`
 	Dirty         bool              `json:"pending_telemetry"`
 	Staged        int               `json:"staged"`
+	Estimate      bool              `json:"estimate_feedback"`
+	Estimated     int               `json:"estimated"`
 	Reports       int               `json:"reports"`
 	Failed        []string          `json:"failed_steps,omitempty"`
 }
@@ -140,6 +142,7 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 	f.Var(&traits, "trait", "workspace technology (repeatable)")
 	user := f.String("user", "", "GitHub member login")
 	share := f.Bool("publish", false, "submit changed aggregate snapshots daily for these repositories")
+	estimate := f.Bool("estimate", false, "also send bounded pairs of assistant replies and human follow-ups to Codex for separate recurrence estimates")
 	manual := f.Bool("manual", false, "run via automation tick instead of installing a timer")
 	accept := f.Bool("accept-codex", false, "allow Codex processing of selected human messages and PR artifacts, and host rule sync")
 	if err := f.Parse(args); err != nil {
@@ -152,6 +155,7 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 		dirs = append(dirs, ".")
 	}
 	e := enrollment{User: *user, Workspaces: map[string]string{}, Sources: splitCSV(src), Traits: splitCSV(traits), Share: *share, Manual: *manual, Pending: true, Dirty: *share}
+	e.Estimate = *estimate
 	for _, tr := range e.Traits {
 		if !insight.ValidSlug(tr) {
 			return fmt.Errorf("invalid trait %q", tr)
@@ -203,6 +207,10 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 		fmt.Fprintf(diag, "Member: %s; checkouts: %v; sources: %v. Sync home and checkout instructions. Codex may send recent human messages and PR code to its provider. Allow? [y/N] ", e.User, e.Workspaces, e.Sources)
 		if !reader.Scan() || !strings.EqualFold(strings.TrimSpace(reader.Text()), "y") {
 			return errors.New("enrollment cancelled")
+		}
+		if !e.Estimate {
+			fmt.Fprint(diag, "Also send paired assistant replies and human feedback to Codex for separate estimates? [y/N] ")
+			e.Estimate = reader.Scan() && strings.EqualFold(strings.TrimSpace(reader.Text()), "y")
 		}
 		if !e.Share {
 			fmt.Fprint(diag, "Publish daily project aggregates (all recorded sources, no raw messages) to gosuda/1? [y/N] ")
@@ -311,8 +319,12 @@ func (e *enrollment) tick(ctx context.Context, db store.Store, home string, now 
 		n, err := proposeRepeated(ctx, db, v, e.User, projects, sources, now.AddDate(0, 0, -30))
 		e.Staged += n
 		record("proposals", err)
-		if err == nil {
-			e.Pending = false
+		e.Pending = err != nil
+		if e.Estimate {
+			count, estimateErr := estimateFeedback(ctx, db, v, e.User, projects, sources, e.Traits, now.AddDate(0, 0, -30))
+			e.Estimated += count
+			record("estimates", estimateErr)
+			e.Pending = e.Pending || estimateErr != nil
 		}
 	}
 	n, err := verifyOpenPRs(ctx, v, "gosuda", e.Workspaces, home)
@@ -338,11 +350,18 @@ func (e *enrollment) refresh(ctx context.Context, db store.Store, v insight.Vaul
 		return errors.New(reason)
 	}
 	for dir, id := range e.Workspaces {
-		if _, _, err = syncLocalAgentHosts(host, v, e.User, "gosuda", dir, id, orgSyncOptions{Traits: e.Traits}); err != nil {
+		if _, _, err = syncLocalAgentHosts(db, host, v, e.User, "gosuda", dir, id, orgSyncOptions{Traits: e.Traits}); err != nil {
 			return err
 		}
 	}
-	if !e.Share || !e.Dirty || now.Sub(e.Published) < 24*time.Hour {
+	if !e.Share || now.Sub(e.Published) < 24*time.Hour {
+		return nil
+	}
+	last, err := db.LatestObservation()
+	if err != nil {
+		return err
+	}
+	if !e.Dirty && !last.After(e.Published) {
 		return nil
 	}
 	snap, err := insight.CollectTelemetry(db, v, insight.TelemetryOptions{User: e.User, Projects: projects, EvalUsers: []string{"gosuda"}, SnapshotID: "latest"})

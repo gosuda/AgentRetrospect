@@ -782,6 +782,14 @@ func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	}, nil
 }
 
+func (b MountBundle) Revisions() []string {
+	revisions := make([]string, 0, len(b.Cards))
+	for _, c := range b.Cards {
+		revisions = append(revisions, c.Revision())
+	}
+	return revisions
+}
+
 type ReviewOptions struct {
 	Accept    []string
 	AcceptAll bool
@@ -1325,6 +1333,7 @@ type SyncTargetResult struct {
 }
 
 type SyncResult struct {
+	Revisions          []string           `json:"-"`
 	DryRun             bool               `json:"dry_run,omitempty"`
 	ActiveRules        int                `json:"active_rules"`
 	MechanizedExcluded int                `json:"mechanized_excluded"`
@@ -1356,6 +1365,9 @@ func (v Vault) Sync(opts SyncOptions) (SyncResult, error) {
 		Targets:            make([]SyncTargetResult, 0, len(opts.Targets)),
 	}
 
+	if opts.Role != RoleVerifier {
+		res.Revisions = bundle.Revisions()
+	}
 	for _, rawTarget := range opts.Targets {
 		abs, err := filepath.Abs(rawTarget)
 		if err != nil {

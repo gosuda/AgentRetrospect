@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gosuda/AgentRetrospect/action"
 	"github.com/gosuda/AgentRetrospect/insight"
 	"github.com/gosuda/AgentRetrospect/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -26,7 +27,10 @@ Subcommands:
   upsert      add, update, or merge insight cards from JSON on stdin or --file
   review      inspect, accept, or drop staged candidate cards in .staging/
   sync        compile active rules into host rule files (excluding mechanized rules)
-  check       measure pre- vs. post-rule recurrence rates across local Pebble history
+  personal    mount private project rules in a registered checkout
+  feedback    inspect Watch candidates and actual delivery and observation times locally
+  observe     explicitly classify a human evidence event for an active rule
+  check       report confirmed and estimated feedback separately
   candidates  list project/trait/org rules confirmed across projects, sessions, or members
   promote     promote a rule across scopes (project -> trait -> global) or users (<member> -> gosuda)
   mechanize   graduate a rule to lint/test enforcement and retire it from prompt sync/mount
@@ -133,6 +137,10 @@ func insightCommand(ctx context.Context, db store.Store, args []string, in io.Re
 		return insightReviewCmd(db, subArgs, out, diag)
 	case "sync":
 		return insightSyncCmd(db, subArgs, out, diag)
+	case "personal":
+		return personalMount(ctx, db, subArgs, out, diag)
+	case "observe", "feedback":
+		return feedbackCommand(db, sub, subArgs, out, diag)
 	case "check":
 		return insightCheckCmd(ctx, db, subArgs, out, diag)
 	case "candidates":
@@ -267,6 +275,7 @@ func insightMountCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f.Var(&traits, "trait", "trait topic slug(s) (omit for all traits)")
 	project := f.String("project", "", "optional project ID or slug")
 	role := f.String("role", "", "prompt role: implementer (default) or verifier (context-isolated falsification probes)")
+	source := f.String("source", "", "record implementer delivery for this agent and --project")
 	maxCards := f.Int("max-cards", 0, "optional card limit (1-200)")
 	format := f.String("format", "markdown", "markdown or json")
 	if err := f.Parse(args); err != nil {
@@ -297,10 +306,17 @@ func insightMountCmd(db store.Store, args []string, out, diag io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *format == "json" {
-		return json.NewEncoder(out).Encode(bundle)
+	if *source != "" && (!action.ValidSource(*source) || !action.ValidID(*project) || *role == insight.RoleVerifier) {
+		return errors.New("--source requires an implementer mount and exact --project")
 	}
-	_, err = io.WriteString(out, bundle.Markdown())
+	if *format == "json" {
+		err = json.NewEncoder(out).Encode(bundle)
+	} else {
+		_, err = io.WriteString(out, bundle.Markdown())
+	}
+	if err == nil && *source != "" {
+		err = db.ReplaceDeliveries("cli-mount", *project, *source, bundle.Revisions(), time.Now().UTC())
+	}
 	return err
 }
 
@@ -483,6 +499,7 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f.Var(&traits, "trait", "optional trait slug(s)")
 	project := f.String("project", "", "optional project slug")
 	role := f.String("role", "", "target role: implementer (default) or verifier")
+	source := f.String("source", "", "record successful delivery for this host (defaults to no attribution)")
 	force := f.Bool("force", false, "overwrite unmanaged manual edits in target file")
 	dryRun := f.Bool("dry-run", false, "preview sync changes without writing files")
 	if err := f.Parse(args); err != nil {
@@ -519,6 +536,9 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 			scList = append(scList, insight.ScopeProject)
 		}
 	}
+	if *source != "" && !action.ValidSource(*source) {
+		return errors.New("invalid host --source")
+	}
 	res, err := v.Sync(insight.SyncOptions{
 		Users:   uList,
 		Scopes:  scList,
@@ -531,6 +551,13 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 	})
 	if err != nil {
 		return err
+	}
+	if !*dryRun && *source != "" {
+		for _, target := range res.Targets {
+			if err := db.ReplaceDeliveries(target.Path, firstNonEmpty(*project, "*"), *source, res.Revisions, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 	}
 	return json.NewEncoder(out).Encode(res)
 }
@@ -783,6 +810,7 @@ func insightMechanizeCmd(db store.Store, args []string, out, diag io.Writer) err
 }
 
 type mcpMountQuery struct {
+	Source         string   `json:"source,omitempty" jsonschema:"Record implementer delivery to this agent in the current project"`
 	Users          []string `json:"users,omitempty" jsonschema:"User handles to mount (defaults to configured user)"`
 	Traits         []string `json:"traits,omitempty" jsonschema:"Trait topic slugs to include (omit for all traits)"`
 	IncludeProject *bool    `json:"include_project,omitempty" jsonschema:"Include insights for the current MCP project (default true)"`
@@ -850,6 +878,14 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		})
 		if err != nil {
 			return nil, err
+		}
+		if q.Source != "" {
+			if !action.ValidSource(q.Source) || proj == "" || q.Role == insight.RoleVerifier {
+				return nil, errors.New("source requires an implementer project mount")
+			}
+			if err := db.ReplaceDeliveries("mcp-mount", proj, q.Source, bundle.Revisions(), time.Now().UTC()); err != nil {
+				return nil, err
+			}
 		}
 		if q.Format == "json" {
 			return bundle, nil
@@ -919,7 +955,11 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		return v.Upsert(defaultUser, []insight.Card{card}, insight.UpsertOptions{Stage: true})
 	})
 
-	register(s, "check_insights", "Measure pre- vs. post-rule recurrence rates for active rules in this project.", func(struct{}) (any, error) {
+	register(s, "observe_insight", "Record an explicitly reviewed human feedback event for this project. Confirm applicability and use of the rule; do not submit inferred guesses.", func(q observationInput) (any, error) {
+		return observeFeedback(db, v, defaultUser, project, q)
+	})
+
+	register(s, "check_insights", "Report confirmed and estimated feedback separately for active rules in this project.", func(struct{}) (any, error) {
 		if defaultUser == "" {
 			return nil, errors.New("configure --user on 'retrospect mcp' or run 'retrospect insight init --user <handle>' first")
 		}

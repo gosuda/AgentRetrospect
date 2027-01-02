@@ -76,12 +76,19 @@ func TestRepeatedProposalBoundaries(t *testing.T) {
 			t.Fatalf("leaked %q in model input", forbidden)
 		}
 	}
-	const valid = `[{"id":"check-write","title":"Check writes","impact":"correctness","rule":"Propagate write errors.","rejected":"Ignoring write errors.","trigger":"Writing data.","verify":"Test a failing writer.","refs":[1,3]}]`
+	const valid = `[{"id":"check-write","title":"Check writes","impact":"correctness","rule":"Propagate write errors.","rejected":"Ignoring write errors.","trigger":"Writing data.","verify":"Test a failing writer.","watch":["unchecked writ*"],"refs":[1,3]}]`
 	for _, bad := range []string{
 		"null", valid + "[]", strings.Replace(valid, `"id"`, `"scope":"global","id"`, 1),
 		strings.Replace(valid, "1,3", "1,2", 1), strings.Replace(valid, "1,3", "1,3,3", 1),
 		strings.Replace(valid, "1,3", "1,5", 1), strings.Replace(valid, "1,3", "0,3", 1),
 		strings.Replace(valid, "Check writes", "Reply in Korean", 1),
+		strings.Replace(valid, `"watch":["unchecked writ*"],`, "", 1),
+		strings.Replace(valid, `"unchecked writ*"`, "", 1),
+		strings.Replace(valid, "unchecked writ*", "undefined variable", 1),
+		strings.Replace(valid, "unchecked writ*", "*", 1),
+		strings.Replace(valid, "unchecked writ*", "w*", 1),
+		strings.Replace(valid, "unchecked writ*", `write","WRITE`, 1),
+		strings.Replace(valid, "unchecked writ*", `write","wri*","writ*","wr*","rem*","remo*","remove","unchecked","uncheck*`, 1),
 	} {
 		if _, err := stageRepeated(db, v, "dev", project, messages, bad); err == nil {
 			t.Errorf("accepted invalid proposal %s", bad)
@@ -98,6 +105,9 @@ func TestRepeatedProposalBoundaries(t *testing.T) {
 	staged, err := v.List(filter)
 	if err != nil || len(staged) != 1 || staged[0].State != insight.StateCandidate || staged[0].Scope != insight.ScopeProject || staged[0].Topic != "app" || len(staged[0].Evidence) != 2 {
 		t.Fatalf("invalid staged rules: %v, %v", staged, err)
+	}
+	if got := staged[0].Watch; len(got) != 1 || got[0] != "unchecked writ*" {
+		t.Fatalf("wrong staged watch probes: %v", got)
 	}
 	for _, e := range staged[0].Evidence {
 		if e.Project != project || e.Source != "codex" || e.ID != "e" {

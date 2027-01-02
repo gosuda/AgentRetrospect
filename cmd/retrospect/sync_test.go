@@ -179,7 +179,7 @@ topic: architecture
 	if err := json.Unmarshal([]byte(data), &snap); err != nil || snap.Totals.Requests != 1 || snap.Totals.Sessions != 1 ||
 		strings.Contains(data, "래퍼") || strings.Contains(data, "stateless pass-through") ||
 		len(snap.Projects) != 1 || snap.Projects[0].Project != "//net/portal-tunnel" || len(snap.Recurrence) != 1 ||
-		snap.Recurrence[0].PostRequests != 1 || len(snap.Recurrence[0].Projects) != 1 {
+		snap.Recurrence[0].Candidates != 1 || snap.Recurrence[0].Confirmed.Relevant != 0 || len(snap.Recurrence[0].Projects) != 1 {
 		t.Fatalf("tool activity or unrelated project in publication: %s (%v)", data, err)
 	}
 	portalBlob := runGit(t, userBare, "show", "refs/heads/land/retrospect-sync-alice:net/portal-tunnel/main.go")

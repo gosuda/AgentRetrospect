@@ -409,7 +409,7 @@ func dirExists(p string) bool {
 
 // Home files carry the member's global judgments only. Organization rules
 // and selected traits belong inside an explicitly selected checkout.
-func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, project string, opts orgSyncOptions) (int, []AgentHostTargetResult, error) {
+func syncLocalAgentHosts(db store.Store, home string, v insight.Vault, user, org, workspace, project string, opts orgSyncOptions) (int, []AgentHostTargetResult, error) {
 	var results []AgentHostTargetResult
 	users := []string{user}
 	global := []string{insight.ScopeGlobal}
@@ -431,6 +431,11 @@ func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, pro
 			return err
 		}
 		results = append(results, AgentHostTargetResult{Agent: agent, RulePath: target, RuleAction: r.Targets[0].Action, SkillsDir: skills})
+		if agent == "agy" && !opts.DryRun {
+			if err := db.ReplaceDeliveries(target, "*", agent, r.Revisions, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		return install(skills)
 	}
 	if err := managed("agents-universal", filepath.Join(home, ".agents", "rules", "gosuda-judgment.md"), filepath.Join(home, ".agents", "skills")); err != nil {
@@ -439,6 +444,9 @@ func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, pro
 	if dirExists(filepath.Join(home, ".gemini")) {
 		cfg := filepath.Join(home, ".gemini", "config")
 		if err := managed("agy", filepath.Join(cfg, "rules", "gosuda-judgment.md"), filepath.Join(cfg, "skills")); err != nil {
+			return 0, nil, err
+		}
+		if _, err := upsertFencedSection(filepath.Join(cfg, "rules", "retrospect-project.md"), personalDirective("agy"), opts.DryRun); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -456,8 +464,14 @@ func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, pro
 		if !dirExists(dir) {
 			continue
 		}
-		if err := fence(host.name, filepath.Join(dir, host.file), body); err != nil {
+		target := filepath.Join(dir, host.file)
+		if err := fence(host.name, target, body+"\n\n"+personalDirective(host.name)); err != nil {
 			return 0, nil, err
+		}
+		if !opts.DryRun {
+			if err := db.ReplaceDeliveries(target, "*", host.name, bundle.Revisions(), time.Now().UTC()); err != nil {
+				return 0, nil, err
+			}
 		}
 		if host.name != "omp" {
 			skills := filepath.Join(dir, "skills")
@@ -479,9 +493,22 @@ func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, pro
 		}
 		active += len(rules.Cards)
 		text := rules.Markdown()
-		for _, file := range []string{"AGENTS.md", "CLAUDE.md"} {
-			if err := fence("workspace", filepath.Join(workspace, file), text); err != nil {
+		for _, host := range []struct {
+			file    string
+			sources []string
+		}{
+			{"AGENTS.md", []string{"codex", "omp"}}, {"CLAUDE.md", []string{"claude"}},
+		} {
+			target := filepath.Join(workspace, host.file)
+			if err := fence("workspace", target, text); err != nil {
 				return 0, nil, err
+			}
+			if !opts.DryRun && project != "" {
+				for _, source := range host.sources {
+					if err := db.ReplaceDeliveries(target, project, source, rules.Revisions(), time.Now().UTC()); err != nil {
+						return 0, nil, err
+					}
+				}
 			}
 		}
 		target := filepath.Join(workspace, ".agents", "rules", "gosuda-judgment.md")
@@ -490,6 +517,14 @@ func syncLocalAgentHosts(home string, v insight.Vault, user, org, workspace, pro
 			return 0, nil, err
 		}
 		results = append(results, AgentHostTargetResult{Agent: "workspace", RulePath: target, RuleAction: r.Targets[0].Action})
+		if !opts.DryRun && project != "" {
+			if err := db.ReplaceDeliveries(target, project, "agy", r.Revisions, time.Now().UTC()); err != nil {
+				return 0, nil, err
+			}
+			if err := db.SetPrivateMount(workspace, store.PrivateMount{Project: project, User: user, Vault: v.Root(), Traits: opts.Traits}); err != nil {
+				return 0, nil, err
+			}
+		}
 	}
 	return active, results, nil
 }
@@ -611,7 +646,7 @@ func runOrgSync(ctx context.Context, db store.Store, opts orgSyncOptions) (OrgSy
 			return OrgSyncResult{}, err
 		}
 	}
-	activeRules, hostResults, err := syncLocalAgentHosts(homeDir, v, user, org, workspace, project, opts)
+	activeRules, hostResults, err := syncLocalAgentHosts(db, homeDir, v, user, org, workspace, project, opts)
 	if err != nil {
 		return OrgSyncResult{}, err
 	}

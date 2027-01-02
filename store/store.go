@@ -289,6 +289,10 @@ func (s Store) Delete(project, source, session string) error {
 		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
 			return err
 		}
+		span = bounds("observation", project, source, session)
+		if err := b.DeleteRange(span.LowerBound, span.UpperBound, nil); err != nil {
+			return err
+		}
 		// Drop derived postings with the session. Rebuild from remaining
 		// sanitized events on the next indexed search, never from source files.
 		search := bounds(searchVersion, project)

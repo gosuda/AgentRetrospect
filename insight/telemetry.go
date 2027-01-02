@@ -16,7 +16,7 @@ import (
 	"github.com/gosuda/AgentRetrospect/store"
 )
 
-const TelemetrySchemaVersion = 1
+const TelemetrySchemaVersion = 2
 
 type SteeringTotals struct {
 	Sessions           int     `json:"sessions"`
@@ -224,7 +224,6 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 	for i := range recur {
 		recur[i].Title = ""
 		recur[i].Watch = nil
-		recur[i].Recommendation = ""
 	}
 
 	snap := TelemetrySnapshot{
@@ -361,8 +360,16 @@ func (v Vault) ReadTelemetry(users []string, snapshotID string) ([]TelemetrySnap
 		if err := json.Unmarshal(raw, &snap); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", chosen, err)
 		}
-		if snap.User == "" {
-			snap.User = u
+		if snap.User != u || snap.SnapshotID+".json" != filepath.Base(chosen) {
+			return nil, fmt.Errorf("unexpected snapshot identity in %s", chosen)
+		}
+		switch snap.SchemaVersion {
+		case 1:
+			// Legacy watch hits are not observations. Preserve steering totals only.
+			snap.Recurrence = nil
+		case TelemetrySchemaVersion:
+		default:
+			return nil, fmt.Errorf("unsupported telemetry schema in %s", chosen)
 		}
 		out = append(out, snap)
 	}
@@ -370,18 +377,12 @@ func (v Vault) ReadTelemetry(users []string, snapshotID string) ([]TelemetrySnap
 }
 
 type OrgRuleRecurrence struct {
-	Ref          string   `json:"ref"`
-	Title        string   `json:"title"`
-	Members      []string `json:"members"`
-	Projects     []string `json:"projects"`
-	PreRequests  int      `json:"pre_requests"`
-	PreHits      int      `json:"pre_hits"`
-	PreRate      float64  `json:"pre_rate"`
-	PostRequests int      `json:"post_requests"`
-	PostHits     int      `json:"post_hits"`
-	PostRate     float64  `json:"post_rate"`
-	Verdict      string   `json:"verdict"`
-	Action       string   `json:"action,omitempty"`
+	Ref      string   `json:"ref"`
+	Title    string   `json:"title"`
+	Members  []string `json:"members"`
+	Projects []string `json:"projects"`
+	Owner    string   `json:"owner"`
+	Measurement
 }
 
 type OrgReportOptions struct {
@@ -401,6 +402,8 @@ type OrgVaultCounts struct {
 
 type OrgReport struct {
 	Org                 string               `json:"org"`
+	From                string               `json:"from,omitempty"`
+	Until               string               `json:"until,omitempty"`
 	TelemetryMembers    []string             `json:"telemetry_members"`
 	VaultUsers          []string             `json:"vault_users"`
 	Counts              OrgVaultCounts       `json:"counts"`
@@ -438,12 +441,12 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	}
 	// Snapshots may outlive a removed or reclassified rule. Resolve their
 	// references against current engineering judgments, not snapshot prose.
-	activeTitles := make(map[string]string)
+	active := make(map[string]Card)
 	for _, c := range allCards {
 		isOrg := c.User == org
 		switch c.State {
 		case StateActive:
-			activeTitles[c.Scope+":"+c.Topic+"#"+c.ID] = c.Title
+			active[c.Revision()] = c
 			if isOrg {
 				counts.OrgActiveRules++
 			} else {
@@ -466,6 +469,19 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		}
 	}
 
+	if !slices.Contains(users, org) {
+		cards, err := v.List(ListFilter{Users: []string{org}, States: []string{StateActive}})
+		if err != nil {
+			return OrgReport{}, err
+		}
+		for _, c := range cards {
+			active[c.Revision()] = c
+		}
+	}
+	var from, until string
+	if len(snaps) > 0 {
+		from, until = snaps[0].From, snaps[0].Until
+	}
 	var telemetryMembers []string
 	var totals SteeringTotals
 	type projAgg struct {
@@ -483,6 +499,9 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	var ruleOrder []string
 
 	for _, snap := range snaps {
+		if snap.From != from || snap.Until != until {
+			return OrgReport{}, errors.New("cannot aggregate differing telemetry windows; select matching --from and --until bounds")
+		}
 		if !slices.Contains(telemetryMembers, snap.User) {
 			telemetryMembers = append(telemetryMembers, snap.User)
 		}
@@ -503,19 +522,22 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		}
 
 		for _, r := range snap.Recurrence {
-			title, active := activeTitles[r.Ref]
-			if !active {
+			c, ok := active[r.Revision]
+			if !ok || c.User != r.Owner || (r.Owner != org && r.Owner != snap.User) || c.Scope+":"+c.Topic+"#"+c.ID != r.Ref {
 				continue
 			}
-			ra := byRule[r.Ref]
+			ra := byRule[r.Revision]
 			if ra == nil {
 				ra = &ruleAgg{
-					rec:      OrgRuleRecurrence{Ref: r.Ref, Title: title},
+					rec:      OrgRuleRecurrence{Ref: r.Ref, Owner: r.Owner, Title: c.Title},
 					members:  map[string]bool{},
 					projects: map[string]bool{},
 				}
-				byRule[r.Ref] = ra
-				ruleOrder = append(ruleOrder, r.Ref)
+				byRule[r.Revision] = ra
+				ruleOrder = append(ruleOrder, r.Revision)
+			}
+			if ra.members[snap.User] {
+				return OrgReport{}, fmt.Errorf("duplicate rule measurement for %s", snap.User)
 			}
 			ra.members[snap.User] = true
 			for _, p := range r.Projects {
@@ -524,10 +546,11 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 					ra.projects[cp] = true
 				}
 			}
-			ra.rec.PreRequests += r.PreRequests
-			ra.rec.PreHits += r.PreHits
-			ra.rec.PostRequests += r.PostRequests
-			ra.rec.PostHits += r.PostHits
+			ra.rec.Before.add(r.Before)
+			ra.rec.Confirmed.add(r.Confirmed)
+			ra.rec.Estimated.add(r.Estimated)
+			ra.rec.Candidates += r.Candidates
+			ra.rec.Undelivered += r.Undelivered
 		}
 	}
 	slices.Sort(telemetryMembers)
@@ -551,24 +574,7 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 			ra.rec.Projects = append(ra.rec.Projects, p)
 		}
 		slices.Sort(ra.rec.Projects)
-		if ra.rec.PreRequests > 0 {
-			ra.rec.PreRate = round4(float64(ra.rec.PreHits) / float64(ra.rec.PreRequests))
-		}
-		if ra.rec.PostRequests > 0 {
-			ra.rec.PostRate = round4(float64(ra.rec.PostHits) / float64(ra.rec.PostRequests))
-		}
-		switch {
-		case ra.rec.PostRequests == 0:
-			ra.rec.Verdict = "insufficient_data"
-		case ra.rec.PostHits == 0:
-			ra.rec.Verdict = "holding"
-		case ra.rec.PreRequests > 0 && ra.rec.PostRate < ra.rec.PreRate:
-			ra.rec.Verdict = "improved"
-			ra.rec.Action = "consider mechanizing into a test or presubmit check if post_hits keeps growing"
-		default:
-			ra.rec.Verdict = "recurring"
-			ra.rec.Action = "mechanize into capy/presubmit/hook/test and retire via 'retrospect insight mechanize'"
-		}
+		ra.rec.finish()
 		ruleHealth = append(ruleHealth, ra.rec)
 		if ra.rec.Verdict == "recurring" {
 			mechBacklog = append(mechBacklog, ra.rec)
@@ -576,8 +582,7 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	}
 	slices.SortFunc(mechBacklog, func(a, b OrgRuleRecurrence) int {
 		return cmp.Or(
-			cmp.Compare(b.PostHits, a.PostHits),
-			cmp.Compare(b.PostRate, a.PostRate),
+			cmp.Compare(b.Confirmed.Corrections, a.Confirmed.Corrections),
 			cmp.Compare(a.Ref, b.Ref),
 		)
 	})
@@ -588,7 +593,8 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	}
 
 	return OrgReport{
-		Org:                 org,
+		Org:  org,
+		From: from, Until: until,
 		TelemetryMembers:    telemetryMembers,
 		VaultUsers:          users,
 		Counts:              counts,
@@ -624,12 +630,19 @@ func (r OrgReport) Markdown() string {
 		}
 	}
 
+	if r.From != "" || r.Until != "" {
+		fmt.Fprintf(&b, "\nObservation window: [%s, %s)\n", r.From, r.Until)
+	}
+	if len(r.RuleHealth) > 0 {
+		b.WriteString("\n## Corrections / relevant feedback turns\n\n| Owner / rule | Confirmed | Estimated only | Verdict |\n|---|---|---|---|\n")
+		for _, rule := range r.RuleHealth {
+			fmt.Fprintf(&b, "| `%s/%s` | %s | %s | %s |\n", rule.Owner, rule.Ref, rule.Confirmed.summary(), rule.Estimated.summary(), rule.Verdict)
+		}
+	}
 	if len(r.MechanizeBacklog) > 0 {
 		b.WriteString("\n## 2. Mechanization Backlog (Recurring Rules)\n\n")
 		for _, m := range r.MechanizeBacklog {
-			fmt.Fprintf(&b, "- **`[%s]` %s** — post-rule hits: `%d/%d` (%.1f%%) across `%s` -> %s\n",
-				m.Ref, m.Title, m.PostHits, m.PostRequests, m.PostRate*100,
-				strings.Join(m.Members, ", "), m.Action)
+			fmt.Fprintf(&b, "- **`[%s/%s]` %s** — review confirmed corrections before codifying a check.\n", m.Owner, m.Ref, m.Title)
 		}
 	}
 

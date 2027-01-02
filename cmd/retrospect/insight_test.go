@@ -61,14 +61,14 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 		t.Fatalf("expected insufficient_data, got: %+v (%v)", chk, err)
 	}
 
-	// Clean post-rule work -> holding.
+	// An unrelated request after approval is not evidence of successful application.
 	const cleanPost = `{"schema_version":1,"source":"agy","project_id":"mpc-node","session_id":"s2","turn_id":"t1","event_id":"u1","timestamp":"2027-01-01T03:00:00Z","type":"user_message","content":"Implement threshold reshare"}`
 	invoke(t, cleanPost, "import", "--source", "agy", "--format", "jsonl")
-	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "check", "--project", "mpc-node")), &chk); err != nil || chk.Items[0].Verdict != "holding" {
-		t.Fatalf("expected holding, got: %+v (%v)", chk, err)
+	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "check", "--project", "mpc-node")), &chk); err != nil || chk.Items[0].Verdict != "insufficient_data" {
+		t.Fatalf("unrelated request changed verdict: %+v (%v)", chk, err)
 	}
 
-	// Excluding the synthetic review gives a pre-rate of 1/1 vs. 1/2 after.
+	// Watch is a candidate generator. Exclude cited evidence on both sides.
 	const recurPost = `{"schema_version":1,"source":"agy","project_id":"mpc-node","session_id":"s3","turn_id":"t1","event_id":"u1","timestamp":"2027-01-01T04:00:00Z","type":"user_message","content":"무의미한 래퍼 없애"}`
 	invoke(t, recurPost, "import", "--source", "agy", "--format", "jsonl")
 
@@ -99,9 +99,8 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	}
 	raw := mcpChk.Content[0].(*mcp.TextContent).Text
 	if err := json.Unmarshal([]byte(raw), &chk); err != nil || len(chk.Items) != 1 ||
-		chk.Items[0].PreRequests != 1 || chk.Items[0].PreHits != 1 || chk.Items[0].PostRequests != 2 ||
-		chk.Items[0].PostHits != 1 || chk.Items[0].Verdict != "improved" {
-		t.Fatalf("expected improved human-only recurrence, got %s (%v)", raw, err)
+		chk.Items[0].Candidates != 1 || chk.Items[0].Confirmed.Rate != nil || chk.Items[0].Verdict != "insufficient_data" {
+		t.Fatalf("watch match became a correction: %s (%v)", raw, err)
 	}
 
 	// Mechanize into an executable check -> retired from synced prompt file.
@@ -175,12 +174,11 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 	if len(orgRep.HotspotProjects) != 2 || orgRep.HotspotProjects[0].Project != "//net/portal-tunnel" || orgRep.HotspotProjects[0].LongSessions6Plus != 1 {
 		t.Fatalf("expected //net/portal-tunnel ranked #1 hotspot: %+v", orgRep.HotspotProjects)
 	}
-	// Pre-rule: 1/4 (0.25); Post-rule: Alice 2/6 + Bob 0/1 = 2/7 (0.2857 >= 0.25) => recurring!
-	if len(orgRep.MechanizeBacklog) != 1 || orgRep.MechanizeBacklog[0].PostHits != 2 || orgRep.MechanizeBacklog[0].PostRequests != 7 {
-		t.Fatalf("unexpected cross-member recurrence sum: %+v", orgRep.MechanizeBacklog)
+	if len(orgRep.MechanizeBacklog) != 0 || len(orgRep.RuleHealth) != 1 || orgRep.RuleHealth[0].Candidates != 2 || orgRep.RuleHealth[0].Verdict != "insufficient_data" {
+		t.Fatalf("unclassified evidence reached backlog: %+v", orgRep)
 	}
 	md := invoke(t, "", "insight", "org-report", "--org", "gosuda", "--dir", vaultDir, "--format", "markdown")
-	if !strings.Contains(md, "Steering Hotspot Projects") || !strings.Contains(md, "Mechanization Backlog") {
+	if !strings.Contains(md, "Steering Hotspot Projects") || !strings.Contains(md, "no sample") || strings.Contains(md, "Mechanization Backlog") {
 		t.Fatalf("unexpected markdown report:\n%s", md)
 	}
 }
@@ -214,7 +212,7 @@ func TestProjectAndGlobalJudgmentsStayScoped(t *testing.T) {
 		t.Fatal(check, err)
 	}
 	for _, r := range check.Items {
-		if r.PostHits != map[string]int{"global:config#options": 2, "project:app#options": 1}[r.Ref] {
+		if r.Candidates != map[string]int{"global:config#options": 2, "project:app#options": 1}[r.Ref] || r.Confirmed.Relevant != 0 {
 			t.Fatalf("unexpected cross-project recurrence: %+v", r)
 		}
 	}
