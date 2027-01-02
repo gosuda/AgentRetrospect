@@ -35,12 +35,13 @@ type Adapter struct {
 }
 
 var adapters = map[string]Adapter{
-	"claude":   {Decode: decodeClaude, Timestamps: "native", Model: true, Branching: true, StableIDs: "native"},
-	"cursor":   {Decode: decodeCursor, Timestamps: "mixed", Model: true, StableIDs: "mixed"},
-	"codex":    {Decode: decodeCodex, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "mixed"},
-	"agy":      {Decode: decodeAgy, Timestamps: "native", Usage: true, Model: true, StableIDs: "derived"},
-	"omp":      {Decode: decodeOMP, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
-	"opencode": {Decode: decodeOpenCode, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
+	"claude":    {Decode: decodeClaude, Timestamps: "native", Model: true, Branching: true, StableIDs: "native"},
+	"cursor":    {Decode: decodeCursor, Timestamps: "mixed", Model: true, StableIDs: "mixed"},
+	"codex":     {Decode: decodeCodex, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "mixed"},
+	"agy":       {Decode: decodeAgy, Timestamps: "native", Usage: true, Model: true, StableIDs: "derived"},
+	"omp":       {Decode: decodeOMP, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
+	"opencode":  {Decode: decodeOpenCode, Timestamps: "native", Usage: true, Model: true, Branching: true, StableIDs: "native"},
+	"webjjonku": {Decode: decodeWebJjonku, Timestamps: "native", StableIDs: "derived"},
 }
 
 func Names() []string { return slices.Sorted(maps.Keys(adapters)) }

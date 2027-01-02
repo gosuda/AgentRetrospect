@@ -7,7 +7,7 @@ Git history shows what you shipped. The reasons you rejected an approach, kept a
 AgentRetrospect pairs two cleanly separated local layers in one binary (`retrospect`) with no embedded model, background daemon, or API key:
 
 1. **1st-stage Conversation Evidence Store (`Pebble`)**: Normalizes and sanitizes transcripts from **Claude Code, Codex, Cursor, OpenCode, Antigravity CLI, and Oh My Pi** into a fast, project-scoped local search index outside Git.
-2. **2nd-stage Distilled Judgment Vault (`<user>/{taste,traits,projects}`)**: Stores human-verified engineering rules, rejected anti-patterns, boundary `Counterexamples`, and recurrence `Watch` probes as portable Git-ready Markdown—syncing bounded `active` rules to host configs, measuring post-rule recurrence rates, and retiring `mechanized` rules once enforced by tests or linters.
+2. **2nd-stage Distilled Judgment Vault (`<user>/{global,traits,projects}`)**: Stores human-verified engineering rules, rejected anti-patterns, boundary `Counterexamples`, and recurrence `Watch` probes as portable Git-ready Markdown—syncing bounded `active` rules to host configs, measuring post-rule recurrence rates, and retiring `mechanized` rules once enforced by tests or linters.
 
 [Quick start](#quick-start) · [MCP setup](#explore-with-your-current-agent) · [Closed-loop insights](#distill-and-verify-engineering-judgment) · [CLI guide](#explore-from-the-terminal) · [Collectors](#collect-selected-conversations) · [v1 JSONL](#v1-event-protocol) · [Security and privacy](#security-and-privacy)
 
@@ -69,10 +69,36 @@ Instead of isolated keyword hits, `context` returns the turn neighborhood (`prio
 }
 ```
 
-Initialize your user-scoped Git insight vault once so defaults persist across CLI and MCP sessions:
+### One-time personal automation
+
+From a trusted `github.com/gosuda` checkout, with Git, authenticated `gh`, and authenticated Codex CLI on PATH:
 
 ```sh
-retrospect insight init --user gosunuts --dir ~/retrospect-insights --target ~/.gemini/config/rules/gosunuts-taste.md
+retrospect join gosuda
+retrospect automation status
+```
+
+Choose sources, confirm Codex processing and optionally allow publishing aggregate counts. To enroll several standalone repositories, pass `--workspace DIR` for each. Add `--trait go` only if it applies to all selected checkouts. Reconfigure with `retrospect leave gosuda` then join again. Leaving stops the timer and disables sources enabled by join; it preserves evidence, local reports, rules and installed skills. `--manual` skips timer registration; `retrospect automation tick` runs one cycle.
+
+- The per-user task runs every five minutes while logged in (Windows Task Scheduler, macOS LaunchAgent or Linux systemd user timer). No agent-specific hooks are required. A cycle without new events is the idle signal, not proof a session ended. Check `failed_steps` in status and run a manual tick for diagnostics.
+- Collection accepts only selected sources and matching canonical repository IDs. On the first cycle and daily, refresh organization rules from `gosuda/0` and update managed home and checkout files. This can produce working-tree changes. Personal global rules stay in home files.
+- After activity settles, Codex can receive up to 48 human follow-ups per repository from the past 30 days. Local CLI does **not** mean offline inference. Proposals require citations across sessions and stay staged. Inspect with `retrospect insight list --staged --user LOGIN --dir ~/.agents/insights` and approve specific IDs with `retrospect insight review --accept ID --user LOGIN --dir ~/.agents/insights`. Never approve response language, tone or agent settings as engineering rules.
+- Independently check up to 100 open non-fork PRs authored by the signed-in account per repository. Each new head uses a fresh ephemeral Codex run on a pinned diff and partial head sources, not the implementation chat. Private reports: `<RETROSPECT_HOME>/reviews/gosuda/<repo>/<number>-<head>.md`. No checkout, test execution, GitHub review, approval or merge. Oversized diffs fail explicitly.
+- Publishing is off unless approved. Opting in submits `latest` aggregates across recorded sources for enrolled projects at most daily when pending, not transcripts or cards. This is a landing request, not confirmation of landing.
+
+### Manual operation
+
+`sync` refreshes organization judgments without a monorepo checkout. Only personal `global` judgments go to home instruction files. Use `--workspace` in an organization Git checkout to apply organization rules there. Add `--trait` for a specific technology. `--offline` uses the local vault. `--dry-run` previews local changes without fetching or scanning.
+
+Collection and publication are separate opt-ins. `scan` and `sync` import only enabled sources; `scan --enable-detected` opts into all detected sources unless narrowed with `--source`. WebJjonku audit records are tool activity, not human requests. Each `--project` selects an exact ID. Only `--publish` submits a snapshot to `gosuda/1`, never the member vault. A snapshot name is a label, not a time filter.
+
+```sh
+retrospect enable codex
+retrospect scan
+retrospect sync --user gosunuts --workspace . --trait go
+retrospect sync --user gosunuts --project github.com/gosuda/portal-tunnel --snapshot latest
+# Request publication explicitly:
+retrospect sync --user gosunuts --project github.com/gosuda/portal-tunnel --publish
 ```
 
 To try the CLI in ten seconds without importing your own logs, jump to [Try the sample](#try-the-sample).
@@ -105,11 +131,11 @@ The MCP server exposes ten default tools covering 1st-stage conversation evidenc
 | `search` | Match case-insensitive literal substrings (`text` / `terms`) or unordered Unicode words/prefixes (`words: true`), filter by `role` or `model`, fetch turn-neighborhood `context`, or browse one session. |
 | `read_turns` | Read unabridged sanitized messages for 1–50 `turn_ids` in a session. |
 | `sample` | Draw a uniform random sample of user requests without replacement. |
-| `mount_insights` | Assemble `active` (non-mechanized, non-candidate) operator rules (`taste` + `traits` + current `project`) as Markdown or JSON. |
+| `mount_insights` | Assemble `active` (non-mechanized, non-candidate) engineering judgments (`global` + `traits` + current `project`) as Markdown or JSON. |
 | `search_insights` | Search distilled insight cards across users, scopes, topics, states (`active`, `mechanized`, `candidate`), or `.staging/`. |
 | `propose_insight` | With consent, stage a candidate insight card in `.staging/` citing 1–50 verified project messages (`evidence` + optional `counterexamples`, including >=1 human `user_message`). |
 | `check_insights` | Measure pre-rule (`< applied_at`) vs. post-rule (`>= applied_at`) user correction rates in the current project. |
-| `list_promotion_candidates` | Surface active rules confirmed across >=2 projects or >=3 sessions (`project -> trait -> taste`). |
+| `list_promotion_candidates` | Surface active rules confirmed across >=2 projects or >=3 sessions (`project -> trait -> global`). |
 
 Discovery and search tools accept `source`, `from` (inclusive UTC `YYYY-MM-DD` or RFC 3339 timestamp), and `until` (exclusive UTC `YYYY-MM-DD` or RFC 3339 timestamp). Paged tools return `next_offset`; pass it back as `offset` (page size 1–50, default 10). In `read_turns`, messages longer than 2,048 bytes split across consecutive items sharing the same `event_id` across pages.
 
@@ -157,9 +183,9 @@ Raw transcripts are noisy; not every turn belongs in Git or in your agent's prom
   .gitignore                        # ignores */.staging/
   gosunuts/
     profile.yaml
-    taste/                          # stack-agnostic aesthetics & execution discipline (max 12 active)
+    global/                          # cross-project engineering invariants (max 12 active)
       architecture.md
-      execution.md
+      verification.md
     traits/                         # domain, language, protocol, or storage principles
       go-concurrency.md
       crypto-memory.md
@@ -167,10 +193,19 @@ Raw transcripts are noisy; not every turn belongs in Git or in your agent's prom
       mpc-node.md
 ```
 
-Each card captures a **contrastive operator decision** rather than generic advice, linking lossless 1st-stage `Pebble` pointers (`Evidence` and optional boundary `Counterexamples`) without copying private transcript text into Git:
+The handle identifies the owner, not a personal preference layer. Store only repeatable engineering decisions with a concrete failure or maintenance cost, a defined trigger, a rejected alternative, evidence and an observable check. Leave conversation language, tone, formatting, agent settings and one-off instructions outside the vault. `impact` must be one of `correctness`, `reliability`, `security`, `performance`, `maintainability` or `verification`. Review the meaning before activation; field validation and common chat-directive checks do not verify the claim.
+
+`insight sync` defaults to global rules. Use `insight mount --trait go --project app` to include the selected technology and repository. Project rules are evaluated only against matching projects in recurrence reports.
+
+**Upgrading existing vaults:** Review old cards, including staged ones, before syncing. Move only qualifying stack-independent cards from `taste/` to `global/`, set `scope: global`, and update the owner profile to `schema_version: 2` and the new scope list. Add `Impact` and `Verify` to retained cards in every scope. The old scope is not an alias. Unclassified records remain on disk but are not eligible for prompts, promotion, or recurrence. Run `insight sync --dry-run` before updating managed files.
+
+Example with message references rather than transcript text:
 
 ```markdown
 ## [delete-legacy-on-cutover] Replace legacy paths cleanly instead of maintaining dual compat layers
+
+- **Impact**: maintainability
+- **Verify**: Build every internal caller without the old API and test a deployed external client against the new service.
 
 - **Rule**: Migrate callers in the same change and delete superseded types, flags, and shims unless backward compatibility is an explicit external contract.
 - **Rejected**: Retaining dual code paths, compatibility wrappers, or opt-in boolean mode flags around an internal redesign.
@@ -186,15 +221,15 @@ Each card captures a **contrastive operator decision** rather than generic advic
 
 ### Guardrails against review bloat and prompt rot
 
-- **Verified provenance (human or reproduced blind-spot catch)**: `VerifyInsightCitations` verifies every `Evidence` and `Counterexamples` reference against `Pebble` in one read snapshot. Supporting `Evidence` requires either at least one human `user_message` or an independent-context verifier catch carrying a concrete reproduction `proof` (for example `proof="go test ./config -run TestExplicitOptionPrecedence"`), rejecting unverified synthetic review dumps (`FIX:`, `CodeRabbit`, `Copilot`, `Greptile`). Disproved review false positives belong in `Counterexamples` so future verifiers do not repeat them.
-- **Context-isolated `--role verifier` mounting**: Cards support an optional `Verify` falsification probe alongside `Rule` / `Rejected` / `Trigger`. `retrospect insight mount --role implementer` (default) emits design invariants for implementation agents, while `--role verifier` (and MCP `mount_insights({"role":"verifier"})`) emits artifact-first falsification probes and false-positive counterexample guards for independent reviewers that inspect diffs before reading PR narratives.
-- **Compaction & honest baseline clocks**: Upserting new `Evidence` or `Counterexamples` into an unchanged rule merges citations in place (`merged_evidence`) while preserving its original `Applied-At` timestamp. `taste` enforces a hard cap of **12 active rules** per user (`MaxCardsPerTopic = 20`).
+- **Citation provenance**: `VerifyInsightCitations` resolves supporting messages and counterexamples against local Pebble. Live writes require human support. An assistant-only report needs a reproduction note (`proof`), `insight upsert --stage`, and explicit `insight review --accept` after checking the result. Foreign citations also require staging. `proof_citations` counts submitted notes, not passing tests or confirmed defects.
+- **Context-isolated `--role verifier` mounting**: Cards require a `Verify` falsification probe alongside `Rule` / `Rejected` / `Trigger`. `retrospect insight mount --role implementer` (default) emits design invariants for implementation agents, while `--role verifier` (and MCP `mount_insights({"role":"verifier"})`) emits artifact-first falsification probes and false-positive counterexample guards for independent reviewers that inspect diffs before reading PR narratives.
+- **Compaction & honest baseline clocks**: Upserting new `Evidence` or `Counterexamples` into an unchanged rule merges citations in place (`merged_evidence`) while preserving its original `Applied-At` timestamp. `global` enforces a hard cap of **12 active rules** per user (`MaxCardsPerTopic = 20`).
 - **Closed-loop recurrence & mechanization (`candidate -> active -> mechanized`)**:
   1. **Stage & review**: Stage candidates via MCP `propose_insight` or `retrospect insight upsert --project app --stage < batch.json`, then inspect and activate with `retrospect insight review --user gosunuts --accept <id>`.
-  2. **Sync to host rules**: `retrospect insight sync --target ~/.gemini/config/rules/gosunuts-taste.md` compiles only `active` cards with a SHA-256 tamper guard (refusing to overwrite manual edits without `--force`).
+  2. **Sync to host rules**: `retrospect insight sync --target ~/.gemini/config/rules/gosunuts-global.md` compiles only `active` cards with a SHA-256 tamper guard (refusing to overwrite manual edits without `--force`).
   3. **Measure recurrence**: `retrospect insight check --project app` (or MCP `check_insights`) compares pre-rule (`< Applied-At`) vs. post-rule (`>= Applied-At`) user correction hit rates across `Watch` word-prefix queries, returning `insufficient_data`, `holding`, `improved`, or `recurring` (excluding cited `Evidence` and `Counterexamples` from false post-rule hits).
-  4. **Promote & mechanize**: Promote cross-project or cross-member rules (`retrospect insight candidates --org gosuda`, `retrospect insight promote --from project:app#id --to trait:go-architecture`, or `retrospect insight promote --from-user alice --to-user gosuda --from trait:go#id`). Once a rule is enforced by a test, compiler check, or linter—or whenever a prose rule reports `recurring`—codify it and run `retrospect insight mechanize --ref taste:architecture#no-wrappers --by "layer_dag_test.go"`. Mechanized cards stay searchable in Git history while `mount` and `sync` drop them automatically so prompt overhead **shrinks** over time.
-  5. **Organization steering telemetry & report**: Export privacy-safe session steering counts (`requests_per_session`, turn-length distribution, and active-rule recurrence numerators/denominators with zero raw transcript text or local paths) via `retrospect insight telemetry --user <handle> --snapshot 2027-w01`, and aggregate every member's snapshot + vault cards into one improvement backlog with `retrospect insight org-report --org gosuda --format markdown`.
+  4. **Promote & mechanize**: Promote cross-project or cross-member rules (`retrospect insight candidates --org gosuda`, `retrospect insight promote --from project:app#id --to trait:go-architecture`, or `retrospect insight promote --from-user alice --to-user gosuda --from trait:go#id`). Once a rule is enforced by a test, compiler check, or linter—or whenever a prose rule reports `recurring`—codify it and run `retrospect insight mechanize --ref global:architecture#no-wrappers --by "layer_dag_test.go"`. Mechanized cards stay searchable in Git history while `mount` and `sync` drop them automatically so prompt overhead **shrinks** over time.
+  5. **Organization steering telemetry & report**: Export privacy-safe session steering counts (`requests_per_session`, turn-length distribution, and active-rule recurrence numerators/denominators with zero raw transcript text or local paths) via `retrospect insight telemetry --user <handle> --project github.com/gosuda/portal-tunnel --snapshot 2027-w01`, and aggregate every member's snapshot + vault cards into one improvement backlog with `retrospect insight org-report --org gosuda --format markdown`.
 
 See [Delegating engineering judgment to coding agents](docs/engineering-judgment.md) for guidance on separating exploration from delegation mistakes and deciding where each invariant belongs.
 
@@ -310,7 +345,7 @@ retrospect delete --project app --source omp --session SESSION_ID
 | `adapter/` | Stateless v1 JSONL decoder and native readers (`agy`, `claude`, `codex`, `cursor`, `omp`, `opencode`). |
 | `action/` | Event validation, credential redaction, bounded Markdown/JSON previews, and streaming usage reports. |
 | `store/` | Pebble persistence, timeline ordering, folded-Unicode word/trigram bitset indexing, and citation verification. |
-| `insight/` | User-scoped Git insight vault (`<user>/{taste,traits,projects}`), atomic compaction, host rule sync, and recurrence tracking. |
+| `insight/` | User-scoped Git insight vault (`<user>/{global,traits,projects}`), atomic compaction, host rule sync, and recurrence tracking. |
 | `cmd/retrospect/` | CLI subcommands, incremental file watcher, and unified stdio MCP server. |
 | `skill/` | Portable host skills for [evidence & insight distillation](skill/agent-retrospect/SKILL.md), [PR assessment](skill/agent-retrospect-pr/SKILL.md), and [career reflection](skill/agent-retrospect-career/SKILL.md). |
 

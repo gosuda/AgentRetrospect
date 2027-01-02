@@ -23,6 +23,11 @@ import (
 
 const help = `retrospect: explore local conversation history and distill engineering judgment
 
+  join gosuda [--workspace DIR]      choose sources, consent and install personal automation
+  automation status|tick              inspect or run the joined workflow
+  leave gosuda                        stop automation without deleting local evidence
+  scan [--enable-detected]            auto-discover and incrementally import local coding-agent logs
+  sync [--workspace DIR] [--offline]  refresh rules; telemetry publication requires --project ID --publish
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   capabilities                        show native readers and v1 JSONL capabilities
@@ -41,7 +46,7 @@ const help = `retrospect: explore local conversation history and distill enginee
   mcp --project ID [--user HANDLE] [--insights-dir PATH]
                                       serve project evidence and insight tools on stdio
   insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize|telemetry|org-report ...
-                                      manage user-scoped distilled insights (<user>/{taste,traits,projects,telemetry})
+                                      manage user-scoped distilled insights (<user>/{global,traits,projects,telemetry})
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
@@ -92,6 +97,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	if args[0] == "skill" {
 		return skillCommand(args[1:], in, out, diagnostics)
 	}
+	if args[0] == "join" || args[0] == "automation" || args[0] == "leave" {
+		return automationCommand(ctx, args, in, out, diagnostics)
+	}
 	db, err := store.Open(os.Getenv("RETROSPECT_HOME"))
 	if err != nil {
 		return err
@@ -105,6 +113,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "scan":
+		return scanCommand(ctx, db, args, out, diagnostics)
+	case "sync":
+		return syncCommand(ctx, db, args, out, diagnostics)
 	case "insight":
 		return insightCommand(ctx, db, args, in, out, diagnostics)
 	case "explore":

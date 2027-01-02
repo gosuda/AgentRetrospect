@@ -114,7 +114,7 @@ func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ev, ce, err := s.VerifyInsightCitations("p1", false,
+	ev, ce, err := s.VerifyInsightCitations("p1", store.LiveJudgment,
 		[]store.InsightEvidence{{Source: "local", Session: "s1", Turn: "1", ID: "u1"}, {Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "a1"}},
 		[]store.InsightEvidence{{Project: "p2", Source: "local", Session: "s2", Turn: "1", ID: "c1"}},
 	)
@@ -123,7 +123,7 @@ func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 	}
 
 	// Reject cross-project counterexample when locked to MCP server project.
-	if _, _, err := s.VerifyInsightCitations("p1", true,
+	if _, _, err := s.VerifyInsightCitations("p1", store.ProjectProposal,
 		[]store.InsightEvidence{{Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
 		[]store.InsightEvidence{{Project: "p2", Source: "local", Session: "s2", Turn: "1", ID: "c1"}},
 	); err == nil {
@@ -131,7 +131,7 @@ func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 	}
 
 	// Reject overlap between evidence and counterexamples.
-	if _, _, err := s.VerifyInsightCitations("p1", false,
+	if _, _, err := s.VerifyInsightCitations("p1", store.LiveJudgment,
 		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
 		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "u1"}},
 	); err == nil {
@@ -139,17 +139,31 @@ func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 	}
 
 	// Reject assistant-only or synthetic review dump evidence.
-	if _, _, err := s.VerifyInsightCitations("p1", false,
+	if _, _, err := s.VerifyInsightCitations("p1", store.LiveJudgment,
 		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "1", ID: "a1"}},
 		nil,
 	); err == nil {
 		t.Fatal("accepted assistant-only evidence without human user turn")
 	}
-	if _, _, err := s.VerifyInsightCitations("p1", false,
+	if _, _, err := s.VerifyInsightCitations("p1", store.LiveJudgment,
 		[]store.InsightEvidence{{Project: "p1", Source: "local", Session: "s1", Turn: "2", ID: "bot1"}},
 		nil,
 	); err == nil {
 		t.Fatal("accepted synthetic review dump as human user request")
+	}
+
+	if err := s.Configure("enable", "webjjonku"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{action.User, action.Assistant} {
+		audit := action.Event{Version: 1, Source: "webjjonku", Project: "p1", Session: "audit", Turn: "tool", ID: kind, Type: kind, Time: base, Content: "update_plan"}
+		if _, err := s.Import("webjjonku", "", []action.Event{audit}); err != nil {
+			t.Fatal(err)
+		}
+		refs := []store.InsightEvidence{{Source: "webjjonku", Session: "audit", Turn: "tool", ID: kind, Proof: "passed"}}
+		if _, _, err := s.VerifyInsightCitations("p1", store.ProjectProposal, refs, nil); err == nil {
+			t.Fatalf("tool activity %s qualified as evidence", kind)
+		}
 	}
 
 	if err := s.SetInsightDefaults(store.InsightDefaults{User: "gosunuts", Dir: filepath.Join(dir, "insights"), SyncTargets: []string{filepath.Join(dir, "rule.md")}}); err != nil {

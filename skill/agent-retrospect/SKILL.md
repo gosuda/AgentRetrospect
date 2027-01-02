@@ -1,6 +1,6 @@
 ---
 name: agent-retrospect
-description: Explore project conversations across coding agents to recover context, check evidence and counterexamples behind decisions, distill recurring operator judgments into a user-scoped Git vault (<user>/{taste,traits,projects}), measure post-rule recurrence, and retire mechanized rules.
+description: Recover project context, distill evidence-backed engineering judgments into an owner-scoped Git vault (<user>/{global,traits,projects}), measure recurrence, and retire mechanized rules.
 ---
 
 # Agent Retrospect
@@ -21,6 +21,9 @@ Run this stage only when recurring corrections emerge or the developer asks to d
 
 ### Guardrails
 
+- **Engineering only, before staging**: Identify the repeatable decision, affected artifact, concrete cost of a wrong choice, applicability boundary, and observable falsification check. If any is missing, keep the exchange as local context only. Never create, promote, mount, or measure rules about response language, tone, length, Markdown presentation, personal taste, host settings, one-off tasks, or conversational nudges. Distinguish those from product contracts such as encoding exported Markdown.
+- Set `impact` to `correctness`, `reliability`, `security`, `performance`, `maintainability`, or `verification`. Supply a concrete `verify` check against code, builds, tests, or runtime behavior. Do not invent an impact or a probe to qualify a preference. Apply the same criteria to all owners and scopes, including previously stored candidates.
+
 - **Verified provenance (human or reproduced blind-spot catch)**: Every card cites 1–50 verified messages (`evidence` plus optional boundary `counterexamples`, total <= 50). Supporting `evidence` requires either >=1 non-synthetic human `user_message` or >=1 independent-context verifier catch carrying a concrete `proof` (`proof="<failing-repro-test-or-command>"`). Unverified synthetic bot or subagent review dumps (`FIX:`, `CodeRabbit`, `Copilot`, `Greptile`, `egm-*`, `reviews`, `council`, `prism`) without reproduction proof are rejected; disproved false-positive review claims belong in `counterexamples` so future verifiers do not repeat them.
 - **Context isolation over review stacking**: Prevent implementer mistakes upfront via `mount_insights` (`--role implementer`) and `retrospect insight sync`. When running an independent verifier in a `no-human-review` flow, mount falsification probes in a fresh context (`mount_insights({"role":"verifier"})`, `--role verifier`) without implementer chat history rather than chaining opinionated review passes.
 - **Stage before activation**: `propose_insight` and `retrospect insight upsert --stage` write candidates only to `<user>/.staging/`. Activating rules (`insight review --accept`), syncing host rule files (`insight sync`), or mutating Git history requires explicit developer approval.
@@ -30,7 +33,7 @@ Run this stage only when recurring corrections emerge or the developer asks to d
 1. **Check recurrence health first**: Run MCP `check_insights` or `retrospect insight check --user <handle> --project <ID>` to inspect pre-rule (`< applied_at`) vs. post-rule (`>= applied_at`) request hit rates before mining new cards.
 2. **Extract contrastive cards (`Merge > Replace > Add`)**:
    - From the causal chain (`prior_request` -> `previous_reply` -> `request`, or an independent verifier catch paired with its reproduction `proof`), map the agent's plausible mistake to `rejected`, the operator's invariant (1–2 sentences) to `rule`, the applicability boundary to `trigger`, an artifact-first falsification probe (orthogonal option/state combinations to test without trusting implementer intent) to `verify`, disproved false positives or legitimate exceptions to `counterexamples`, and 1–4 distinctive `--words` probes to `watch`.
-   - Route scope to `taste` (`<user>/taste/<topic>.md`, stack-agnostic judgment aesthetics, capped at 12 active rules), `trait` (`<user>/traits/<domain>.md`, language/runtime/protocol invariants), or `project` (`<user>/projects/<repo-slug>.md`, single-repository constraints).
+   - Use the narrowest supported scope: `project` (`<user>/projects/<repo-slug>.md`, one repository), `trait` (`<user>/traits/<domain>.md`, language/runtime/protocol), or `global` (`<user>/global/<topic>.md`, stack-independent engineering invariants, capped at 12 active rules). The owner controls sharing, not applicability.
    - Merge new `evidence` or `counterexamples` into an existing card ID when the rule is unchanged so `applied_at` stays intact.
 3. **Stage, review, and sync** (with developer consent):
    - Stage via MCP `propose_insight` or `retrospect insight upsert --user <handle> --project <ID> --stage < batch.json`.

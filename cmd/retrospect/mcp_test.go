@@ -313,16 +313,18 @@ func TestMCPProjectEvidenceAndDefaultInsights(t *testing.T) {
 	userEv := insight.Evidence{Source: "demo", Session: "setup", Turn: "t1", ID: "u1"}
 	replyEv := insight.Evidence{Source: "demo", Session: "lint", Turn: "t2", ID: "a2"}
 	reject(a, "propose_insight", map[string]any{
-		"scope": "project", "id": "empty-ev", "title": "T", "rule": "R", "rejected": "X", "trigger": "W",
+		"scope": "project", "id": "empty-ev", "title": "T", "rule": "R", "rejected": "X", "trigger": "W", "impact": "verification", "verify": "Check the lockfile.",
 		"evidence": []insight.Evidence{},
 	})
 	reject(a, "propose_insight", map[string]any{
-		"scope": "project", "id": "assistant-only", "title": "T", "rule": "R", "rejected": "X", "trigger": "W",
+		"scope": "project", "id": "assistant-only", "title": "T", "rule": "R", "rejected": "X", "trigger": "W", "impact": "verification", "verify": "Check the lockfile.",
 		"evidence": []insight.Evidence{replyEv},
 	})
 	proposal := map[string]any{
 		"scope":           "project",
 		"id":              "use-pnpm-lockfile",
+		"impact":          "reliability",
+		"verify":          "Check that a clean frozen install resolves every declared dependency.",
 		"title":           "Verify pnpm lockfile",
 		"rule":            "Use pnpm and verify lockfile password=privateSample.",
 		"rejected":        "Running npm or skipping lockfile verification.",
@@ -333,6 +335,9 @@ func TestMCPProjectEvidenceAndDefaultInsights(t *testing.T) {
 	}
 	// Cross-project MCP server ('long') must reject citations belonging only to 'sample'.
 	reject(reader, "propose_insight", proposal)
+	proposal["rule"] = "Always respond in Korean."
+	reject(a, "propose_insight", proposal)
+	proposal["rule"] = "Use pnpm and verify lockfile password=privateSample."
 	proposed := call(a, "propose_insight", proposal)
 	if !strings.Contains(proposed, `"staged":true`) {
 		t.Fatal(proposed)
@@ -510,6 +515,8 @@ func TestSingleAgentInsightRetrospectiveLifecycle(t *testing.T) {
 	call("propose_insight", map[string]any{
 		"scope":    "project",
 		"id":       "verify-merge-gate",
+		"impact":   "verification",
+		"verify":   "Run verify-merge against the combined dependency tree and check affected consumers.",
 		"title":    "Run verify-merge before closing code changes",
 		"rule":     "Run verify-merge on code and dependency changes before opening or closing a PR.",
 		"rejected": "Relying on package-local unit tests alone without checking merge-tree consumers.",

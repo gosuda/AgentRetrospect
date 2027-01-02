@@ -39,6 +39,8 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 		Rule:     "Migrate callers directly and delete pass-through wrappers API_KEY=secretCanary99.",
 		Rejected: "Adding forwarding wrappers that own no state.",
 		Trigger:  "Refactoring interfaces or helpers.",
+		Impact:   "maintainability",
+		Verify:   "Trace the caller to the state owner and check whether the wrapper enforces a contract.",
 		Watch:    []string{"래퍼* 없애*", "wrapper* delete*"},
 		Evidence: []insight.Evidence{
 			{Project: `C:\workspace\portal-tunnel`, Source: "agy", Session: "s:1", Turn: "t 1", ID: "u`1"},
@@ -89,7 +91,7 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 		t.Fatalf("AppliedAt clock reset or counterexamples lost on merge: %+v", afterMerge[0])
 	}
 
-	// Promote project -> taste.
+	// Promote project -> global.
 	cands, err := v.PromotionCandidates(insight.CandidateOptions{Users: []string{"gosunuts"}})
 	if err != nil || len(cands) != 1 {
 		t.Fatal(cands, err)
@@ -97,17 +99,17 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	if _, err := v.Promote(insight.PromoteOptions{
 		FromUser: "gosunuts",
 		FromRef:  "project:portal-tunnel#no-pass-through-wrappers",
-		ToDest:   "taste:minimalism",
+		ToDest:   "global:minimalism",
 		Now:      t2,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Sync active rule into host rule file and guard local edits.
-	ruleTarget := filepath.Join(t.TempDir(), "rules", "gosunuts-taste.md")
+	ruleTarget := filepath.Join(t.TempDir(), "rules", "gosunuts-global.md")
 	syncRes, err := v.Sync(insight.SyncOptions{
 		Users:   []string{"gosunuts"},
-		Scopes:  []string{insight.ScopeTaste},
+		Scopes:  []string{insight.ScopeGlobal},
 		Targets: []string{ruleTarget},
 	})
 	if err != nil || syncRes.ActiveRules != 1 || syncRes.Targets[0].Action != "written" {
@@ -116,15 +118,15 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	if err := os.WriteFile(ruleTarget, []byte("# Hand-edited\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeTaste}, Targets: []string{ruleTarget}}); err == nil {
+	if _, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeGlobal}, Targets: []string{ruleTarget}}); err == nil {
 		t.Fatal("overwrote unmanaged hand-edited rule file without Force")
 	}
-	if _, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeTaste}, Targets: []string{ruleTarget}, Force: true}); err != nil {
+	if _, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeGlobal}, Targets: []string{ruleTarget}, Force: true}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Mechanize rule -> retires from Mount and removes empty synced file.
-	mech, err := v.Mechanize("gosunuts", "taste:minimalism#no-pass-through-wrappers", "ast-grep: rules/no-passthrough-wrapper.yml", false)
+	mech, err := v.Mechanize("gosunuts", "global:minimalism#no-pass-through-wrappers", "ast-grep: rules/no-passthrough-wrapper.yml", false)
 	if err != nil || mech.State != insight.StateMechanized {
 		t.Fatal(mech, err)
 	}
@@ -132,9 +134,86 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	if err != nil || len(mountedAfter.Cards) != 0 || mountedAfter.MechanizedCount != 1 {
 		t.Fatalf("mechanized card still consuming prompt budget: %+v", mountedAfter)
 	}
-	syncAfter, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeTaste}, Targets: []string{ruleTarget}})
+	syncAfter, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeGlobal}, Targets: []string{ruleTarget}})
 	if err != nil || syncAfter.ActiveRules != 0 || syncAfter.MechanizedExcluded != 1 || syncAfter.Targets[0].Action != "removed" {
 		t.Fatal(syncAfter, err)
+	}
+}
+
+func TestEngineeringJudgmentBoundary(t *testing.T) {
+	v, err := insight.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := insight.Card{
+		Scope: "project", Topic: "renderer", ID: "encoding",
+		Title:  "Preserve Unicode in Markdown responses",
+		Impact: "correctness", Rule: "Respond with UTF-8 when exporting Korean Markdown.",
+		Rejected: "Encoding exported documents with the system code page.",
+		Trigger:  "Serving an exported document.",
+		Verify:   "Round-trip a document containing Korean text and compare Unicode code points.",
+		Evidence: []insight.Evidence{{Project: "renderer", Source: "codex", Session: "a", Turn: "1", ID: "u"}},
+	}
+	for _, sc := range []string{"global", "trait", "project"} {
+		for _, rule := range []string{"한국어로 응답", "답변은 간결하게", "Always reply in Korean.", "Use a friendly tone.", "Use Markdown for replies."} {
+			pref := product
+			pref.Scope, pref.Rule = sc, rule
+			for _, stage := range []bool{true, false} {
+				if _, err := v.Upsert("alice", []insight.Card{pref}, insight.UpsertOptions{Stage: stage}); err == nil {
+					t.Fatalf("accepted %q in %s (stage=%v)", rule, sc, stage)
+				}
+			}
+		}
+	}
+	for _, field := range []string{"agent-setting", "personal-preference", "one-off", ""} {
+		bad := product
+		bad.Impact = field
+		if _, err := v.Upsert("alice", []insight.Card{bad}, insight.UpsertOptions{}); err == nil {
+			t.Fatalf("accepted impact %q", field)
+		}
+	}
+	unverifiable := product
+	unverifiable.Verify = ""
+	if _, err := v.Upsert("alice", []insight.Card{unverifiable}, insight.UpsertOptions{}); err == nil {
+		t.Fatal("accepted an invariant with no verification condition")
+	}
+	if _, err := v.Upsert("alice", []insight.Card{product}, insight.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A hand-edited record beside a valid product contract must not be promoted
+	// or mounted, even when it claims a valid engineering impact.
+	file := filepath.Join(v.Root(), "alice", "projects", "renderer.md")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const extra = `
+## [style] Reply in Korean
+
+- **Impact**: correctness
+- **Rule**: 한국어로 응답
+- **Rejected**: English replies
+- **Trigger**: Every session
+- **Verify**: Inspect the reply
+- **Applied-At**: 2027-01-01T00:00:00Z
+- **Watch**: "Korean"
+- **Evidence**:
+  - ` + "`project=renderer source=codex session=a turn=1 event=u`\n"
+	if err := os.WriteFile(file, append(raw, extra...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Promote(insight.PromoteOptions{FromUser: "alice", FromRef: "project:renderer#style", ToDest: "global:style"}); err == nil {
+		t.Fatal("promoted a chat directive from disk")
+	}
+	for _, role := range []string{"implementer", "verifier"} {
+		m, err := v.Mount(insight.MountOptions{Users: []string{"alice"}, Project: "renderer", Role: role})
+		if err != nil || len(m.Cards) != 1 || m.Cards[0].ID != "encoding" || m.Cards[0].Impact != "correctness" {
+			t.Fatalf("wrong %s selection: %+v, %v", role, m, err)
+		}
+	}
+	if _, err := v.Mount(insight.MountOptions{Users: []string{"alice"}, Scopes: []string{"taste"}}); err == nil {
+		t.Fatal("obsolete scope silently produced an empty mount")
 	}
 }
 
@@ -177,6 +256,8 @@ func TestCanonicalProjectPrivacyAndCrossUserOrgLoop(t *testing.T) {
 		Rule:     "Resolve sibling modules via root go.work and never commit ../ local replace lines in go.mod.",
 		Rejected: "Committing replace x => ../y in a mirrored module go.mod.",
 		Trigger:  "Editing go.mod across gosuda Go modules.",
+		Impact:   "reliability",
+		Verify:   "Build the exported module without its parent workspace.",
 		Watch:    []string{"replace* 빼*", "go.work* 써*"},
 		Evidence: []insight.Evidence{
 			{Project: `C:\Users\alice\gosuda-0\net\portal-tunnel`, Source: "codex", Session: "sa1", Turn: "t1", ID: "u1"},

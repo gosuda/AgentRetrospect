@@ -3,7 +3,6 @@ package insight
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/gosuda/AgentRetrospect/action"
@@ -12,9 +11,9 @@ import (
 
 type RuleRecurrence struct {
 	Ref            string   `json:"ref"`
-	Title          string   `json:"title"`
+	Title          string   `json:"title,omitempty"`
 	AppliedAt      string   `json:"applied_at"`
-	Watch          []string `json:"watch"`
+	Watch          []string `json:"watch,omitempty"`
 	Projects       []string `json:"projects"`
 	PreRequests    int      `json:"pre_requests"`
 	PreHits        int      `json:"pre_hits"`
@@ -26,22 +25,41 @@ type RuleRecurrence struct {
 	Recommendation string   `json:"recommendation,omitempty"`
 }
 
-// CheckRecurrence measures pre-rule (< AppliedAt) vs. post-rule (>= AppliedAt) user correction rates
-// directly in-process against Store without spawning subprocesses.
-func CheckRecurrence(db store.Store, projects []string, cards []Card) ([]RuleRecurrence, error) {
-	return CheckRecurrenceMapped(db, projects, cards, nil)
-}
-
-// CheckRecurrenceMapped behaves like CheckRecurrence while accepting optional local-to-canonical
-// project mappings (for example from Git remotes or worktrees) so RuleRecurrence never leaks local paths.
-func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, canonicalMap map[string]string) ([]RuleRecurrence, error) {
-	out := []RuleRecurrence{}
-
-	localProjects, slugMap, canonOf, err := discoverStoreProjects(db, canonicalMap)
+// CheckRecurrence evaluates all three scopes. Unlike a prompt mount, a report
+// can span multiple projects; project rules stay within the selected set.
+func (v Vault) CheckRecurrence(db store.Store, projects, users []string, canonicalMap map[string]string) ([]RuleRecurrence, error) {
+	local, slugs, canon, err := discoverStoreProjects(db, canonicalMap)
 	if err != nil {
 		return nil, err
 	}
+	selected := selectProjects(local, canon, projects)
+	return v.checkRecurrence(db, users, selected, slugs, canon, time.Time{}, time.Time{})
+}
 
+// Resolve selectors once. A repository basename is not authorization for a
+// different repository with the same name.
+func selectProjects(local []string, canon map[string]string, selectors []string) []string {
+	var selected []string
+	for _, p := range local {
+		if IsScratchProject(p) || canon[p] == "" || IsScratchProject(canon[p]) {
+			continue
+		}
+		if len(selectors) == 0 || slices.Contains(selectors, p) || slices.Contains(selectors, canon[p]) {
+			selected = append(selected, p)
+		}
+	}
+	return selected
+}
+
+func (v Vault) checkRecurrence(db store.Store, users, selected []string, slugMap map[string][]string, canonOf map[string]string, from, until time.Time) ([]RuleRecurrence, error) {
+	out := []RuleRecurrence{}
+	if len(selected) == 0 {
+		return out, nil
+	}
+	cards, err := v.List(ListFilter{Users: users, States: []string{StateActive, StateMechanized}})
+	if err != nil {
+		return nil, err
+	}
 	type activeCardPlan struct {
 		card          Card
 		appliedAt     time.Time
@@ -49,8 +67,15 @@ func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, cano
 		parsedWatches []store.WordQuery
 	}
 	var plans []activeCardPlan
+	seen := make(map[[3]string]bool)
 	var neededProjects []string
 	for _, c := range cards {
+		// Match mount precedence: a mechanized organization rule hides member copies.
+		key := [3]string{c.Scope, c.Topic, c.ID}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		if c.State != StateActive || len(c.Watch) == 0 || c.AppliedAt == "" {
 			continue
 		}
@@ -59,7 +84,15 @@ func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, cano
 			return nil, fmt.Errorf("%s:%s#%s invalid applied_at: %w", c.Scope, c.Topic, c.ID, err)
 		}
 		appliedAt = appliedAt.UTC()
-		targets := selectCardProjects(c, projects, localProjects, slugMap, canonOf)
+		targets := selected
+		if c.Scope == ScopeProject {
+			targets = nil
+			for _, p := range selected {
+				if slices.Contains(slugMap[p], c.Topic) {
+					targets = append(targets, p)
+				}
+			}
+		}
 		if len(targets) == 0 {
 			continue
 		}
@@ -88,8 +121,8 @@ func CheckRecurrenceMapped(db store.Store, projects []string, cards []Card, cano
 	}
 
 	userEventsByProj := map[string][]action.Event{}
-	if err := db.ScanProjectsEvents(neededProjects, time.Time{}, time.Time{}, func(proj string, e action.Event) error {
-		if e.Type == action.User {
+	if err := db.ScanProjectsEvents(neededProjects, from, until, func(proj string, e action.Event) error {
+		if store.HumanRequest(e) {
 			userEventsByProj[proj] = append(userEventsByProj[proj], e)
 		}
 		return nil
@@ -254,74 +287,4 @@ func discoverStoreProjects(db store.Store, overrides map[string]string) (project
 		addSlug(p, ProjectSlug(cp))
 	}
 	return projects, slugs, canon, nil
-}
-
-func matchesProjectSelector(localProj string, selector string, slugs map[string][]string, canon map[string]string) bool {
-	sel := strings.TrimSpace(selector)
-	if sel == "" {
-		return false
-	}
-	if localProj == sel || canon[localProj] == CanonicalProject(sel) {
-		return true
-	}
-	selSlug := ProjectSlug(sel)
-	return slices.Contains(slugs[localProj], selSlug) || ProjectSlug(localProj) == selSlug
-}
-
-func selectCardProjects(c Card, supplied []string, localProjects []string, slugs map[string][]string, canon map[string]string) []string {
-	var candidates []string
-	add := func(p string) {
-		if p != "" && !slices.Contains(candidates, p) {
-			candidates = append(candidates, p)
-		}
-	}
-	if len(supplied) > 0 {
-		for _, sel := range supplied {
-			sel = strings.TrimSpace(sel)
-			if sel == "" {
-				continue
-			}
-			matchedLocal := false
-			for _, lp := range localProjects {
-				if matchesProjectSelector(lp, sel, slugs, canon) {
-					add(lp)
-					matchedLocal = true
-				}
-			}
-			if !matchedLocal {
-				add(sel)
-			}
-		}
-	} else {
-		for _, lp := range localProjects {
-			if !IsScratchProject(lp) {
-				add(lp)
-			}
-		}
-		for _, ev := range c.Evidence {
-			if ev.Project == "" {
-				continue
-			}
-			matched := false
-			for _, lp := range localProjects {
-				if matchesProjectSelector(lp, ev.Project, slugs, canon) {
-					add(lp)
-					matched = true
-				}
-			}
-			if !matched {
-				add(ev.Project)
-			}
-		}
-	}
-	if c.Scope != ScopeProject {
-		return candidates
-	}
-	var filtered []string
-	for _, p := range candidates {
-		if matchesProjectSelector(p, c.Topic, slugs, canon) {
-			filtered = append(filtered, p)
-		}
-	}
-	return filtered
 }

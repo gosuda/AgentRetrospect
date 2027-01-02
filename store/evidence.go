@@ -9,8 +9,7 @@ import (
 )
 
 // InsightEvidence identifies a visible message in a named project for 2nd-stage distillation.
-// Proof optionally names a concrete reproduction check (for example a red-to-green test or failing
-// command) that validated an independent-context verifier finding in a no-human-review workflow.
+// Proof is the submitter's account of a reproduction check, not a verified result.
 type InsightEvidence struct {
 	Project string `json:"project_id"`
 	Source  string `json:"source"`
@@ -38,11 +37,25 @@ func isSyntheticReviewDump(content string) bool {
 	return false
 }
 
+// HumanRequest excludes automated review dumps and tool-only audit sources,
+// including synthetic user rows imported by older readers.
+func HumanRequest(e action.Event) bool {
+	return e.Type == action.User && e.Source != "webjjonku" && !isSyntheticReviewDump(e.Content)
+}
+
+type CitationPolicy int
+
+const (
+	LiveJudgment CitationPolicy = iota
+	StagedJudgment
+	ProjectProposal
+)
+
 // VerifyInsightCitations resolves 1-50 supporting evidence and optional counterexample
 // references in a single Pebble snapshot, rejects duplicates across both lists, and
-// enforces provenance: supporting evidence requires either >=1 non-synthetic human user request
-// or >=1 reproduced defect citation carrying a concrete Proof artifact, blocking unverified review echoes.
-func (s Store) VerifyInsightCitations(defaultProject string, lockToDefaultProject bool, evidence, counterexamples []InsightEvidence) ([]InsightEvidence, []InsightEvidence, error) {
+// requires a human request or a verifier's reported reproduction. A proof
+// string is a note, not an execution result or approval.
+func (s Store) VerifyInsightCitations(defaultProject string, policy CitationPolicy, evidence, counterexamples []InsightEvidence) ([]InsightEvidence, []InsightEvidence, error) {
 	if len(evidence) == 0 || len(evidence) > 50 {
 		return nil, nil, errors.New("supply 1-50 evidence references")
 	}
@@ -63,7 +76,7 @@ func (s Store) VerifyInsightCitations(defaultProject string, lockToDefaultProjec
 			if strings.TrimSpace(ref.Project) == "" {
 				ref.Project = defaultProject
 			}
-			if lockToDefaultProject && ref.Project != defaultProject {
+			if policy == ProjectProposal && ref.Project != defaultProject {
 				return InsightEvidence{}, record{}, errors.New("citation project_id must match the MCP server project")
 			}
 			ref.Proof = action.Redact(strings.Join(strings.Fields(ref.Proof), " "))
@@ -89,19 +102,21 @@ func (s Store) VerifyInsightCitations(defaultProject string, lockToDefaultProjec
 			return ref, row, nil
 		}
 
-		hasVerifiedProvenance := false
+		var human, reported bool
 		for i, ref := range evidence {
 			res, row, err := resolveOne(ref)
 			if err != nil {
 				return err
 			}
-			if (row.Type == action.User && !isSyntheticReviewDump(row.Content)) || res.Proof != "" {
-				hasVerifiedProvenance = true
-			}
+			human = human || HumanRequest(row.Event)
+			reported = reported || (row.Source != "webjjonku" && row.Type == action.Assistant && res.Proof != "")
 			resolvedEv[i] = res
 		}
-		if !hasVerifiedProvenance {
-			return errors.New("insight evidence must cite >=1 human user request or carry a concrete reproduction proof (unverified review dumps are rejected)")
+		if !human && !reported {
+			return errors.New("cite a human request or stage a verifier report with a reproduction note")
+		}
+		if !human && policy != StagedJudgment && policy != ProjectProposal {
+			return errors.New("a proof note is not a verified run; use --stage and review before activation")
 		}
 		for i, ref := range counterexamples {
 			res, _, err := resolveOne(ref)

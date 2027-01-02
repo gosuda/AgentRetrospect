@@ -18,6 +18,9 @@ func renderTopicFile(user, scope, topic string, cards []Card) []byte {
 	b.WriteString("---\n")
 	for _, c := range cards {
 		b.WriteString("\n## [" + c.ID + "] " + c.Title + "\n\n")
+		if c.Impact != "" {
+			b.WriteString("- **Impact**: " + c.Impact + "\n")
+		}
 		b.WriteString("- **Rule**: " + c.Rule + "\n")
 		b.WriteString("- **Rejected**: " + c.Rejected + "\n")
 		b.WriteString("- **Trigger**: " + c.Trigger + "\n")
@@ -68,11 +71,7 @@ func (m MountBundle) Markdown() string {
 			}
 			b.WriteString(fmt.Sprintf("\n### [%s:%s#%s] %s\n", c.Scope, c.Topic, c.ID, c.Title))
 			b.WriteString("- **Trigger**: " + c.Trigger + "\n")
-			probe := c.Verify
-			if probe == "" {
-				probe = "Trace runtime state decisions from the artifact alone (ignoring PR narrative) and check for untested option/state combinations that violate: " + c.Rule + " (watch for: " + c.Rejected + ")"
-			}
-			b.WriteString("- **Falsify**: " + probe + "\n")
+			b.WriteString("- **Falsify**: " + c.Verify + "\n")
 			b.WriteString("- **Invariant**: " + c.Rule + "\n")
 			if len(c.Counterexamples) > 0 {
 				b.WriteString(fmt.Sprintf("- **False-Positive Guard**: %d recorded boundary counterexample(s); require a concrete failing reproduction path before flagging.\n", len(c.Counterexamples)))
@@ -104,6 +103,7 @@ func FormatCardsMarkdown(cards []Card) string {
 	b.WriteString("# Distilled Insights\n")
 	for _, c := range cards {
 		b.WriteString(fmt.Sprintf("\n## [%s/%s:%s#%s] %s (%s)\n", c.User, c.Scope, c.Topic, c.ID, c.Title, c.State))
+		b.WriteString("- **Impact**: " + c.Impact + "\n")
 		b.WriteString("- **Rule**: " + c.Rule + "\n")
 		b.WriteString("- **Rejected**: " + c.Rejected + "\n")
 		b.WriteString("- **Trigger**: " + c.Trigger + "\n")
@@ -397,6 +397,8 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		}
 		listSection = ""
 		switch {
+		case strings.HasPrefix(line, "- **Impact**: "):
+			cur.Impact = strings.TrimSpace(strings.TrimPrefix(line, "- **Impact**: "))
 		case strings.HasPrefix(line, "- **Rule**: "):
 			cur.Rule = strings.TrimPrefix(line, "- **Rule**: ")
 		case strings.HasPrefix(line, "- **Rejected**: "):

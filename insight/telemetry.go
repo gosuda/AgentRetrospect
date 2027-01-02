@@ -110,22 +110,10 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 		return TelemetrySnapshot{}, err
 	}
 
-	var selectedLocal []string
-	if len(opts.Projects) > 0 {
-		for _, sel := range opts.Projects {
-			for _, lp := range localProjects {
-				if matchesProjectSelector(lp, sel, slugs, canon) && !slices.Contains(selectedLocal, lp) {
-					selectedLocal = append(selectedLocal, lp)
-				}
-			}
-		}
-	} else {
-		for _, lp := range localProjects {
-			if !IsScratchProject(lp) {
-				selectedLocal = append(selectedLocal, lp)
-			}
-		}
+	if len(opts.Projects) == 0 {
+		return TelemetrySnapshot{}, errors.New("telemetry requires at least one explicit --project ID")
 	}
+	selectedLocal := selectProjects(localProjects, canon, opts.Projects)
 
 	type sessionAcc struct {
 		requests       int
@@ -146,7 +134,9 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 		}
 		switch e.Type {
 		case action.User:
-			acc.requests++
+			if store.HumanRequest(e) {
+				acc.requests++
+			}
 		case action.Assistant, action.UsageOnly:
 			acc.assistantTurns[e.Turn] = true
 		}
@@ -177,7 +167,7 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 			byCanon[cp] = ps
 		}
 		for _, acc := range sessions {
-			if acc.requests == 0 && len(acc.assistantTurns) == 0 {
+			if acc.requests == 0 {
 				continue
 			}
 			ps.Sessions++
@@ -225,13 +215,16 @@ func CollectTelemetry(db store.Store, v Vault, opts TelemetryOptions) (Telemetry
 		}
 	}
 
-	bundle, err := v.Mount(MountOptions{Users: cleanEval})
+	recur, err := v.checkRecurrence(db, cleanEval, selectedLocal, slugs, canon, opts.From, opts.Until)
 	if err != nil {
 		return TelemetrySnapshot{}, err
 	}
-	recur, err := CheckRecurrenceMapped(db, opts.Projects, bundle.Cards, opts.CanonicalMap)
-	if err != nil {
-		return TelemetrySnapshot{}, err
+
+	// Snapshots carry counters and references, not card text.
+	for i := range recur {
+		recur[i].Title = ""
+		recur[i].Watch = nil
+		recur[i].Recommendation = ""
 	}
 
 	snap := TelemetrySnapshot{
@@ -398,12 +391,12 @@ type OrgReportOptions struct {
 }
 
 type OrgVaultCounts struct {
-	OrgActiveRules            int `json:"org_active_rules"`
-	OrgMechanizedRules        int `json:"org_mechanized_rules"`
-	MemberActiveRules         int `json:"member_active_rules"`
-	MemberMechanizedRules     int `json:"member_mechanized_rules"`
-	ReproducedVerifierCatches int `json:"reproduced_verifier_catches"`
-	FalsePositiveBoundaries   int `json:"false_positive_boundaries"`
+	OrgActiveRules          int `json:"org_active_rules"`
+	OrgMechanizedRules      int `json:"org_mechanized_rules"`
+	MemberActiveRules       int `json:"member_active_rules"`
+	MemberMechanizedRules   int `json:"member_mechanized_rules"`
+	ProofCitations          int `json:"proof_citations"`
+	FalsePositiveBoundaries int `json:"false_positive_boundaries"`
 }
 
 type OrgReport struct {
@@ -443,10 +436,14 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	if err != nil {
 		return OrgReport{}, err
 	}
+	// Snapshots may outlive a removed or reclassified rule. Resolve their
+	// references against current engineering judgments, not snapshot prose.
+	activeTitles := make(map[string]string)
 	for _, c := range allCards {
 		isOrg := c.User == org
 		switch c.State {
 		case StateActive:
+			activeTitles[c.Scope+":"+c.Topic+"#"+c.ID] = c.Title
 			if isOrg {
 				counts.OrgActiveRules++
 			} else {
@@ -462,7 +459,7 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		if c.State == StateActive || c.State == StateMechanized {
 			for _, ev := range c.Evidence {
 				if ev.Proof != "" {
-					counts.ReproducedVerifierCatches++
+					counts.ProofCitations++
 				}
 			}
 			counts.FalsePositiveBoundaries += len(c.Counterexamples)
@@ -475,7 +472,7 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		ps      ProjectSteering
 		members map[string]bool
 	}
-	bySlug := map[string]*projAgg{}
+	byProject := map[string]*projAgg{}
 
 	type ruleAgg struct {
 		rec      OrgRuleRecurrence
@@ -492,32 +489,28 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 		addTotals(&totals, snap.Totals)
 
 		for _, ps := range snap.Projects {
-			slug := ps.ProjectSlug
-			if slug == "" {
-				slug = ProjectSlug(ps.Project)
-			}
-			agg := bySlug[slug]
+			id := CanonicalProject(ps.Project)
+			agg := byProject[id]
 			if agg == nil {
 				agg = &projAgg{
-					ps: ProjectSteering{
-						Project:     CanonicalProject(ps.Project),
-						ProjectSlug: slug,
-					},
+					ps:      ProjectSteering{Project: id, ProjectSlug: ProjectSlug(id)},
 					members: map[string]bool{},
 				}
-				bySlug[slug] = agg
-			} else if strings.Contains(ps.Project, "/") && !strings.Contains(agg.ps.Project, "/") {
-				agg.ps.Project = CanonicalProject(ps.Project)
+				byProject[id] = agg
 			}
 			agg.members[snap.User] = true
 			addTotals(&agg.ps.SteeringTotals, ps.SteeringTotals)
 		}
 
 		for _, r := range snap.Recurrence {
+			title, active := activeTitles[r.Ref]
+			if !active {
+				continue
+			}
 			ra := byRule[r.Ref]
 			if ra == nil {
 				ra = &ruleAgg{
-					rec:      OrgRuleRecurrence{Ref: r.Ref, Title: r.Title},
+					rec:      OrgRuleRecurrence{Ref: r.Ref, Title: title},
 					members:  map[string]bool{},
 					projects: map[string]bool{},
 				}
@@ -540,7 +533,7 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 	slices.Sort(telemetryMembers)
 
 	var hotspots []ProjectSteering
-	for _, agg := range bySlug {
+	for _, agg := range byProject {
 		agg.ps.Members = len(agg.members)
 		finalizeTotals(&agg.ps.SteeringTotals)
 		hotspots = append(hotspots, agg.ps)
@@ -610,18 +603,18 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 func (r OrgReport) Markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s Engineering Feedback Loop Report\n\n", r.Org)
-	fmt.Fprintf(&b, "- **Vault users**: %d (%s active: %d, mechanized: %d; member active: %d, mechanized: %d; reproduced verifier catches: %d, false-positive counterexamples: %d)\n",
+	fmt.Fprintf(&b, "- **Vault users**: %d (%s active: %d, mechanized: %d; member active: %d, mechanized: %d; proof citations: %d, counterexamples: %d)\n",
 		len(r.VaultUsers), r.Org, r.Counts.OrgActiveRules, r.Counts.OrgMechanizedRules,
 		r.Counts.MemberActiveRules, r.Counts.MemberMechanizedRules,
-		r.Counts.ReproducedVerifierCatches, r.Counts.FalsePositiveBoundaries)
+		r.Counts.ProofCitations, r.Counts.FalsePositiveBoundaries)
 	fmt.Fprintf(&b, "- **Telemetry contributors**: %d (%s)\n", len(r.TelemetryMembers), strings.Join(r.TelemetryMembers, ", "))
-	fmt.Fprintf(&b, "- **Steering KPI**: %d sessions, %d requests (**%.2f requests/session**, 1-2 turn completion: **%.1f%%**, 6+ turn high-friction: **%.1f%%**)\n",
+	fmt.Fprintf(&b, "- **Steering KPI**: %d sessions, %d requests (**%.2f requests/session**, 1-2 requests: **%.1f%%**, 6+ requests: **%.1f%%**)\n",
 		r.Totals.Sessions, r.Totals.Requests, r.Totals.RequestsPerSession,
 		r.Totals.ShortSessionRate*100, r.Totals.LongSessionRate*100)
 
 	if len(r.HotspotProjects) > 0 {
 		b.WriteString("\n## 1. Steering Hotspot Projects\n\n")
-		b.WriteString("| Project | Members | Sessions | Requests/Session | 1-2 Turns | 6+ Turns |\n")
+		b.WriteString("| Project | Members | Sessions | Requests/Session | 1-2 Requests | 6+ Requests |\n")
 		b.WriteString("| :--- | ---: | ---: | ---: | ---: | ---: |\n")
 		for _, p := range r.HotspotProjects {
 			fmt.Fprintf(&b, "| `%s` | %d | %d | %.2f | %d (%.0f%%) | %d (%.0f%%) |\n",
