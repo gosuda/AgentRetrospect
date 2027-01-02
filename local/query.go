@@ -6,7 +6,6 @@ import (
 	"math/rand/v2"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -70,22 +69,16 @@ func compileMatcher(f QueryFilter) (matcher, error) {
 	default:
 		return matcher{}, errors.New("role must be user/human or assistant/agent")
 	}
-	var nonEmpty []string
-	for _, t := range f.Terms {
-		if strings.TrimSpace(t) != "" {
-			nonEmpty = append(nonEmpty, t)
-		}
-	}
-	if len(nonEmpty) > 0 {
+	if len(f.Terms) > 0 {
 		m.hasText = true
 		if f.Words {
-			wq, err := core.ParseWords(nonEmpty...)
+			wq, err := core.ParseWords(f.Terms...)
 			if err != nil {
 				return matcher{}, err
 			}
 			m.words = &wq
 		} else {
-			lits, err := core.CompileLiterals(nonEmpty)
+			lits, err := core.CompileLiterals(f.Terms)
 			if err != nil {
 				return matcher{}, err
 			}

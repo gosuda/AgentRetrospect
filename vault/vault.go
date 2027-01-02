@@ -5,6 +5,7 @@ package vault
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,22 @@ func Open(dir, localProjectsDir string) (Vault, error) {
 }
 
 func (v Vault) Root() string { return v.root }
+
+func (v Vault) storageKey() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(core.PathKey(v.root))))
+}
+
+// Keep the stable lock inode outside the checkout, even for a vault nested in a monorepo.
+func (v Vault) withWriteLock(dryRun bool, fn func() error) error {
+	if dryRun {
+		return fn()
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return err
+	}
+	return core.WithFileLock(filepath.Join(cache, "agent-retrospect", v.storageKey()+".lock"), 5*time.Second, fn)
+}
 
 func scopeFolder(scope string) (string, error) {
 	switch scope {
@@ -85,6 +102,10 @@ func readRuleFile(path, owner, scope, topic, id string) (core.Rule, error) {
 	if err != nil {
 		return core.Rule{}, err
 	}
+	return decodeRule(raw, path, owner, scope, topic, id)
+}
+
+func decodeRule(raw []byte, path, owner, scope, topic, id string) (core.Rule, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var r core.Rule
@@ -124,52 +145,15 @@ type RuleChange struct {
 }
 
 type UpsertOptions struct {
-	DryRun bool
-	Now    time.Time
+	DryRun         bool
+	Now            time.Time
+	globalReleased map[string]int
 }
 
 func mergeRules(cur, inc core.Rule, nowRFC3339 string) (core.Rule, string, error) {
-	citations := slices.Clone(cur.Citations)
-	for _, c := range inc.Citations {
-		if idx := slices.IndexFunc(citations, c.SameEvent); idx >= 0 {
-			if citations[idx].Proof == "" && c.Proof != "" {
-				citations[idx].Proof = c.Proof
-			}
-		} else {
-			citations = append(citations, c)
-		}
+	if err := inc.InheritReferences(cur); err != nil {
+		return core.Rule{}, "", err
 	}
-	counters := slices.Clone(cur.Counterexamples)
-	for _, ce := range inc.Counterexamples {
-		if idx := slices.IndexFunc(counters, ce.SameEvent); idx >= 0 {
-			if counters[idx].Proof == "" && ce.Proof != "" {
-				counters[idx].Proof = ce.Proof
-			}
-		} else {
-			counters = append(counters, ce)
-		}
-	}
-	if len(citations)+len(counters) > core.MaxCitations {
-		return core.Rule{}, "", fmt.Errorf("merged citations exceed %d", core.MaxCitations)
-	}
-	for _, ce := range counters {
-		if slices.ContainsFunc(citations, ce.SameEvent) {
-			return core.Rule{}, "", errors.New("citations and counterexamples overlap")
-		}
-	}
-	watches := slices.Clone(cur.Watch)
-	for _, w := range inc.Watch {
-		if !slices.ContainsFunc(watches, func(x string) bool { return strings.EqualFold(x, w) }) {
-			watches = append(watches, w)
-		}
-	}
-	if len(watches) > core.MaxWatchProbes {
-		return core.Rule{}, "", fmt.Errorf("merged watch queries exceed %d", core.MaxWatchProbes)
-	}
-	if len(watches) == 0 {
-		watches = nil
-	}
-
 	normSame := cur.Title == inc.Title &&
 		cur.Impact == inc.Impact &&
 		cur.ProjectID == inc.ProjectID &&
@@ -179,26 +163,50 @@ func mergeRules(cur, inc core.Rule, nowRFC3339 string) (core.Rule, string, error
 		cur.Verify == inc.Verify &&
 		cur.State == inc.State &&
 		cur.EnforcedBy == inc.EnforcedBy
-	citSame := slices.Equal(cur.Citations, citations) && slices.Equal(cur.Counterexamples, counters) && slices.Equal(cur.Watch, watches)
+	citSame := slices.Equal(cur.Citations, inc.Citations) && slices.Equal(cur.Counterexamples, inc.Counterexamples) && slices.Equal(cur.Watch, inc.Watch)
 	if normSame && citSame {
 		return cur, "unchanged", nil
 	}
-	out := inc
-	out.Citations = citations
-	out.Counterexamples = counters
-	out.Watch = watches
 	if normSame {
-		out.AppliedAt = cur.AppliedAt
-		return out, "merged_citations", nil
+		inc.AppliedAt = cur.AppliedAt
+		return inc, "merged_citations", nil
 	}
 	if inc.AppliedAt == cur.AppliedAt {
-		out.AppliedAt = nowRFC3339
+		inc.AppliedAt = nowRFC3339
 	}
-	return out, "updated", nil
+	return inc, "updated", nil
+}
+
+// Lookup reads one active or mechanized rule by exact (owner, scope, topic, id)
+// if it exists in the vault.
+func (v Vault) Lookup(owner, scope, topic, id string) (core.Rule, bool, error) {
+	p, err := v.rulePath(owner, scope, topic, id)
+	if err != nil {
+		return core.Rule{}, false, err
+	}
+	r, err := readRuleFile(p, owner, scope, topic, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return core.Rule{}, false, nil
+	}
+	if err != nil {
+		return core.Rule{}, false, err
+	}
+	return r, true, nil
 }
 
 // Upsert writes or merges active/mechanized rules into the Git vault as 1-file-per-rule JSON.
 func (v Vault) Upsert(defaultOwner string, input []core.Rule, opts UpsertOptions) ([]RuleChange, error) {
+	var changes []RuleChange
+	err := v.withWriteLock(opts.DryRun, func() error {
+		var err error
+		changes, err = v.upsert(defaultOwner, input, opts)
+		return err
+	})
+	return changes, err
+}
+
+// The caller holds the vault write lock unless this is a read-only preview.
+func (v Vault) upsert(defaultOwner string, input []core.Rule, opts UpsertOptions) ([]RuleChange, error) {
 	if len(input) == 0 || len(input) > 100 {
 		return nil, errors.New("supply 1-100 rules")
 	}
@@ -214,6 +222,7 @@ func (v Vault) Upsert(defaultOwner string, input []core.Rule, opts UpsertOptions
 		act  string
 	}
 	var plans []writePlan
+	planIndex := map[string]int{}
 	topicCounts := map[[3]string]int{}
 	globalAdded := map[string]int{}
 
@@ -239,9 +248,16 @@ func (v Vault) Upsert(defaultOwner string, input []core.Rule, opts UpsertOptions
 			topicCounts[tk] = len(existingTopic)
 		}
 
-		cur, readErr := readRuleFile(p, norm.Owner, norm.Scope, norm.Topic, norm.ID)
+		var cur core.Rule
+		var readErr error
+		prevIdx, seenInBatch := planIndex[p]
+		if seenInBatch {
+			cur = plans[prevIdx].rule
+		} else {
+			cur, readErr = readRuleFile(p, norm.Owner, norm.Scope, norm.Topic, norm.ID)
+		}
 		switch {
-		case errors.Is(readErr, os.ErrNotExist):
+		case !seenInBatch && errors.Is(readErr, os.ErrNotExist):
 			if topicCounts[tk] >= core.MaxRulesPerTopic {
 				return nil, fmt.Errorf("%s:%s already has %d rules (max %d)", norm.Scope, norm.Topic, topicCounts[tk], core.MaxRulesPerTopic)
 			}
@@ -249,6 +265,7 @@ func (v Vault) Upsert(defaultOwner string, input []core.Rule, opts UpsertOptions
 			if norm.Scope == core.ScopeGlobal && norm.State == core.StateActive {
 				globalAdded[norm.Owner]++
 			}
+			planIndex[p] = len(plans)
 			plans = append(plans, writePlan{path: p, rule: norm, act: "added"})
 		case readErr != nil:
 			return nil, readErr
@@ -264,21 +281,32 @@ func (v Vault) Upsert(defaultOwner string, input []core.Rule, opts UpsertOptions
 					globalAdded[norm.Owner]--
 				}
 			}
-			plans = append(plans, writePlan{path: p, rule: merged, act: act})
+			if seenInBatch {
+				if plans[prevIdx].act == "added" {
+					act = "added"
+				} else if act == "unchanged" {
+					act = plans[prevIdx].act
+				}
+				plans[prevIdx] = writePlan{path: p, rule: merged, act: act}
+			} else {
+				planIndex[p] = len(plans)
+				plans = append(plans, writePlan{path: p, rule: merged, act: act})
+			}
 		}
 	}
 
 	for owner, delta := range globalAdded {
-		if delta <= 0 {
+		effective := delta - opts.globalReleased[owner]
+		if effective <= 0 {
 			continue
 		}
 		activeGlobal, err := v.List(ListFilter{Owners: []string{owner}, Scopes: []string{core.ScopeGlobal}, States: []string{core.StateActive}})
 		if err != nil {
 			return nil, err
 		}
-		if len(activeGlobal)+delta > core.MaxActiveGlobalRules {
+		if len(activeGlobal)+effective > core.MaxActiveGlobalRules {
 			return nil, fmt.Errorf("owner %q would have %d active global rules (max %d); mechanize or merge existing global rules first",
-				owner, len(activeGlobal)+delta, core.MaxActiveGlobalRules)
+				owner, len(activeGlobal)+effective, core.MaxActiveGlobalRules)
 		}
 	}
 
@@ -721,6 +749,16 @@ func parseDestination(dest, fallbackID string) (scope, topic, id string, err err
 }
 
 func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
+	var result PromoteResult
+	err := v.withWriteLock(opts.DryRun, func() error {
+		var err error
+		result, err = v.promote(opts)
+		return err
+	})
+	return result, err
+}
+
+func (v Vault) promote(opts PromoteOptions) (PromoteResult, error) {
 	fromOwner := strings.TrimSpace(opts.FromOwner)
 	toOwner := strings.TrimSpace(opts.ToOwner)
 	if toOwner == "" {
@@ -764,7 +802,11 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 		moving.ProjectID = ""
 	}
 
-	changes, err := v.Upsert(toOwner, []core.Rule{moving}, UpsertOptions{DryRun: opts.DryRun, Now: opts.Now})
+	var released map[string]int
+	if fromOwner == toOwner && fromScope == core.ScopeGlobal && moving.State == core.StateActive {
+		released = map[string]int{toOwner: 1}
+	}
+	changes, err := v.upsert(toOwner, []core.Rule{moving}, UpsertOptions{DryRun: opts.DryRun, Now: opts.Now, globalReleased: released})
 	if err != nil {
 		return PromoteResult{}, err
 	}
@@ -791,6 +833,17 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 
 // Mechanize graduates an active rule to code/lint enforcement, retiring it from prompt mounts.
 func (v Vault) Mechanize(owner, ref, enforcedBy string, dryRun bool) (core.Rule, string, error) {
+	var rule core.Rule
+	var path string
+	err := v.withWriteLock(dryRun, func() error {
+		var err error
+		rule, path, err = v.mechanize(owner, ref, enforcedBy, dryRun)
+		return err
+	})
+	return rule, path, err
+}
+
+func (v Vault) mechanize(owner, ref, enforcedBy string, dryRun bool) (core.Rule, string, error) {
 	if !core.ValidSlug(owner) || strings.TrimSpace(enforcedBy) == "" {
 		return core.Rule{}, "", errors.New("supply a valid owner and --by <test-or-lint-path>")
 	}

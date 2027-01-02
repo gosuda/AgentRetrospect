@@ -84,14 +84,16 @@ type mcpStageRuleInput struct {
 }
 
 type mcpObserveRuleInput struct {
-	Mode    string `json:"mode,omitempty" jsonschema:"health (default), candidates, or record"`
+	Mode    string `json:"mode,omitempty" jsonschema:"health (default), candidates, record, or reflect"`
 	Owner   string `json:"owner,omitempty" jsonschema:"Rule owner (defaults to configured user)"`
 	Ref     string `json:"ref,omitempty" jsonschema:"Active rule ref <scope>:<topic>#<id> (required for candidates and record)"`
-	Source  string `json:"source,omitempty" jsonschema:"Event source (mode=record)"`
+	Source  string `json:"source,omitempty" jsonschema:"Event source (mode=record or optional filter for mode=reflect)"`
 	Session string `json:"session_id,omitempty" jsonschema:"Event session_id (mode=record)"`
 	Turn    string `json:"turn_id,omitempty" jsonschema:"Event turn_id (mode=record)"`
 	EventID string `json:"event_id,omitempty" jsonschema:"Human request event_id (mode=record)"`
 	Outcome string `json:"outcome,omitempty" jsonschema:"violation, ok, exception, unrelated, or uncertain (mode=record)"`
+	From    string `json:"from,omitempty" jsonschema:"Inclusive UTC start (mode=reflect)"`
+	Until   string `json:"until,omitempty" jsonschema:"Exclusive UTC end (mode=reflect)"`
 }
 
 func buildMCPServer(env Env, project, defaultUser string, v vault.Vault) *mcp.Server {
@@ -319,13 +321,32 @@ func buildMCPServer(env Env, project, defaultUser string, v vault.Vault) *mcp.Se
 			Rule: q.Rule, Rejected: q.Rejected, Trigger: q.Trigger, Verify: q.Verify,
 			Watch: q.Watch, Citations: verCit, Counterexamples: verCounter,
 		}
-		if err := env.Store.StageCandidate(cand); err != nil {
+		refs, err := env.StageCandidatesWithVaultCheck(v, owner, []core.Rule{cand})
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"staged": cand.Ref(), "owner": owner}, nil
+		return map[string]any{"staged": refs[0], "owner": owner}, nil
 	})
 
-	registerTool(s, "observe_rule", "Check recurrence health, list Watch candidates, or record an explicitly reviewed human feedback outcome.", func(ctx context.Context, q mcpObserveRuleInput) (any, error) {
+	registerTool(s, "observe_rule", "Check recurrence health, list Watch candidates, record an explicitly reviewed human feedback outcome, or run private collaboration reflection.", func(ctx context.Context, q mcpObserveRuleInput) (any, error) {
+		if q.Mode == "reflect" {
+			if q.Source != "" && !core.ValidSource(q.Source) {
+				return nil, errors.New("invalid source filter")
+			}
+			from, err := parseOptionalTime(q.From)
+			if err != nil {
+				return nil, err
+			}
+			until, err := parseOptionalTime(q.Until)
+			if err != nil {
+				return nil, err
+			}
+			events, err := env.Cache.Events(project)
+			if err != nil {
+				return nil, err
+			}
+			return local.ReflectProject(project, events, q.Source, from, until)
+		}
 		owners, err := resolveOwners(nil)
 		if err != nil && q.Owner == "" {
 			return nil, err
@@ -350,7 +371,7 @@ func buildMCPServer(env Env, project, defaultUser string, v vault.Vault) *mcp.Se
 		case "record":
 			return env.recordExplicitObservation(v, owner, project, q.Ref, q.Source, q.Session, q.Turn, q.EventID, q.Outcome)
 		default:
-			return nil, errors.New("mode must be health, candidates, or record")
+			return nil, errors.New("mode must be health, candidates, record, or reflect")
 		}
 	})
 

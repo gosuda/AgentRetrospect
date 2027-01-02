@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -63,6 +65,16 @@ func (v Vault) PullOrgTrunk(ctx context.Context, cacheDir, trunkURL, trunkRef, v
 	if !core.ValidSlug(org) {
 		return false, "", "", errors.New("invalid org slug")
 	}
+	// The remote configuration and target ref are shared by all pulls using this cache.
+	err = core.WithFileLock(filepath.Join(cacheDir, "retrospect.lock"), 5*time.Second, func() error {
+		var pullErr error
+		pulled, trunkCommit, note, pullErr = v.pullOrgTrunk(ctx, cacheDir, trunkURL, trunkRef, vaultPrefix, org)
+		return pullErr
+	})
+	return pulled, trunkCommit, note, err
+}
+
+func (v Vault) pullOrgTrunk(ctx context.Context, cacheDir, trunkURL, trunkRef, vaultPrefix, org string) (pulled bool, trunkCommit, note string, err error) {
 	if err := ensureBareCache(ctx, cacheDir); err != nil {
 		return false, "", "", err
 	}
@@ -88,21 +100,111 @@ func (v Vault) PullOrgTrunk(ctx context.Context, cacheDir, trunkURL, trunkRef, v
 	trunkCommit = strings.TrimSpace(string(shaOut))
 
 	cleanPrefix := strings.Trim(path.Clean(strings.ReplaceAll(vaultPrefix, `\`, "/")), "/")
-	treeSpec := trunkCommit + ":" + cleanPrefix + "/" + org
-	if _, err := gitInBare(fetchCtx, cacheDir, nil, "rev-parse", "--verify", "-q", treeSpec); err != nil {
-		return false, trunkCommit, fmt.Sprintf("%s/%s not yet landed on %s; keeping local vault", cleanPrefix, org, trunkRef), nil
-	}
-	tarBytes, err := gitInBare(fetchCtx, cacheDir, nil, "archive", "--format=tar", treeSpec)
+	treePath := cleanPrefix + "/" + org
+	// An empty listing, unlike a failed rev-parse, confirms deletion of the last rule.
+	tree, err := gitInBare(fetchCtx, cacheDir, nil, "ls-tree", "-z", trunkCommit, "--", treePath)
 	if err != nil {
 		return false, trunkCommit, "", err
 	}
-	if err := v.extractOrgTar(tarBytes, org); err != nil {
-		return false, trunkCommit, "", err
+	var files map[string][]byte
+	if len(tree) != 0 {
+		tarBytes, err := gitInBare(fetchCtx, cacheDir, nil, "archive", "--format=tar", trunkCommit+":"+treePath)
+		if err != nil {
+			return false, trunkCommit, "", err
+		}
+		files, err = readOrgTar(tarBytes, org)
+		if err != nil {
+			return false, trunkCommit, "", err
+		}
+	} else {
+		note = fmt.Sprintf("%s not present on %s", treePath, trunkRef)
 	}
-	return true, trunkCommit, "", nil
+
+	snapshot := filepath.Join(cacheDir, "retrospect", v.storageKey()+"-"+org+".json")
+	source := sha256.Sum256([]byte(strings.Join([]string{trunkURL, trunkRef, treePath}, "\x00")))
+	err = v.withWriteLock(false, func() error {
+		return v.reconcileOrg(snapshot, org, hex.EncodeToString(source[:]), files)
+	})
+	return len(tree) != 0 && err == nil, trunkCommit, note, err
 }
 
-func (v Vault) extractOrgTar(tarBytes []byte, org string) error {
+// Only these exact slash-separated paths are managed, both in the archive and
+// when processing a previous snapshot. Never clean an alias into a rule path.
+func orgRulePath(name string) (scope, topic, id string, ok bool) {
+	folder, rest, _ := strings.Cut(name, "/")
+	topic, file, _ := strings.Cut(rest, "/")
+	id, ok = strings.CutSuffix(file, ".json")
+	if !ok || !core.ValidSlug(topic) || !core.ValidSlug(id) {
+		return "", "", "", false
+	}
+	switch folder {
+	case "global":
+		scope = core.ScopeGlobal
+	case "traits":
+		scope = core.ScopeTrait
+	case "projects":
+		scope = core.ScopeProject
+	default:
+		return "", "", "", false
+	}
+	return scope, topic, id, true
+}
+
+func readOrgTar(tarBytes []byte, org string) (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return files, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		scope, topic, id, ok := orgRulePath(hdr.Name)
+		if !ok {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			return nil, fmt.Errorf("remote rule %q is not a regular file", hdr.Name)
+		}
+		if hdr.Size < 0 || hdr.Size > 2<<20 {
+			return nil, fmt.Errorf("remote vault entry %q exceeds 2 MiB limit", hdr.Name)
+		}
+		data := make([]byte, hdr.Size)
+		if _, err := io.ReadFull(tr, data); err != nil {
+			return nil, fmt.Errorf("remote vault entry %q: %w", hdr.Name, err)
+		}
+		if _, err := decodeRule(data, hdr.Name, org, scope, topic, id); err != nil {
+			return nil, err
+		}
+		files[hdr.Name] = data
+	}
+}
+
+// Keep only path and digest metadata in the private cache, not rule prose or URLs.
+type orgSnapshot struct {
+	Source string            `json:"source"`
+	Files  map[string]string `json:"files"`
+}
+
+func (v Vault) reconcileOrg(snapshot, org, source string, files map[string][]byte) (err error) {
+	var previous orgSnapshot
+	raw, err := os.ReadFile(snapshot)
+	if err == nil {
+		if err := json.Unmarshal(raw, &previous); err != nil {
+			return fmt.Errorf("read org snapshot: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	// A missing subtree on a different repository, ref or prefix is not a deletion.
+	if files == nil && source != previous.Source {
+		return nil
+	}
+	if len(previous.Files) == 0 && len(files) == 0 {
+		return nil
+	}
 	if err := os.MkdirAll(v.root, 0755); err != nil {
 		return err
 	}
@@ -112,56 +214,96 @@ func (v Vault) extractOrgTar(tarBytes []byte, org string) error {
 	}
 	defer root.Close()
 
-	tr := tar.NewReader(bytes.NewReader(tarBytes))
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
+	// Install all validated replacements before pruning. Restore earlier files
+	// if any write, removal, or snapshot publication fails.
+	undo := make(map[string][]byte)
+	defer func() {
+		if err != nil {
+			for dest, data := range undo {
+				err = errors.Join(err, replaceOrgRule(root, dest, data))
+			}
+		}
+	}()
+	apply := func(name string, data []byte) error {
+		dest := filepath.Join(org, filepath.FromSlash(name))
+		resolved, err := core.ConfinePath(v.root, dest)
+		if err != nil {
+			return err
+		}
+		if core.PathKey(resolved) != core.PathKey(filepath.Join(v.root, dest)) {
+			return fmt.Errorf("org rule path %q crosses a symlink", dest)
+		}
+		before, err := root.ReadFile(dest)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if bytes.Equal(before, data) {
 			return nil
 		}
-		if err != nil {
+		// Preserve local edits when the corresponding remote file disappears.
+		if data == nil && fmt.Sprintf("%x", sha256.Sum256(before)) != previous.Files[name] {
+			return nil
+		}
+		if err := replaceOrgRule(root, dest, data); err != nil {
 			return err
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		undo[dest] = before
+		return nil
+	}
+	next := orgSnapshot{Source: source, Files: make(map[string]string, len(files))}
+	for name, data := range files {
+		if err := apply(name, data); err != nil {
+			return err
+		}
+		next.Files[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	for name := range previous.Files {
+		if _, ok := next.Files[name]; ok {
 			continue
 		}
-		if hdr.Size < 0 || hdr.Size > 2<<20 {
-			return fmt.Errorf("remote vault entry %q exceeds 2 MiB limit", hdr.Name)
+		if _, _, _, ok := orgRulePath(name); !ok {
+			return fmt.Errorf("invalid path in org snapshot: %q", name)
 		}
-		cleanRel := path.Clean(strings.TrimPrefix(strings.ReplaceAll(hdr.Name, `\`, "/"), "/"))
-		parts := strings.Split(cleanRel, "/")
-		// Accept <scope>/<topic>/<id>.json rule files only.
-		if len(parts) != 3 || (parts[0] != "global" && parts[0] != "traits" && parts[0] != "projects") ||
-			!core.ValidSlug(parts[1]) || !strings.HasSuffix(parts[2], ".json") || !core.ValidSlug(strings.TrimSuffix(parts[2], ".json")) {
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
-		if err != nil || int64(len(data)) > hdr.Size {
-			return fmt.Errorf("remote vault entry %q size mismatch", hdr.Name)
-		}
-		dest := filepath.Join(org, parts[0], parts[1], parts[2])
-		if err := root.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-			return err
-		}
-		tmp := dest + "." + rand.Text() + ".tmp"
-		f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		if err != nil {
-			return err
-		}
-		_, wErr := f.Write(data)
-		var sErr error
-		if wErr == nil {
-			sErr = f.Sync()
-		}
-		cErr := f.Close()
-		if err := errors.Join(wErr, sErr, cErr); err != nil {
-			_ = root.Remove(tmp)
-			return err
-		}
-		if err := root.Rename(tmp, dest); err != nil {
-			_ = root.Remove(tmp)
+		if err := apply(name, nil); err != nil {
 			return err
 		}
 	}
+	if previous.Source == source && maps.Equal(previous.Files, next.Files) {
+		return nil
+	}
+	raw, err = json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	return core.WriteAtomic(snapshot, raw, 0600)
+}
+
+func replaceOrgRule(root *os.Root, dest string, data []byte) error {
+	if data == nil {
+		return root.Remove(dest)
+	}
+	if err := root.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		return err
+	}
+	tmp := dest + "." + rand.Text() + ".tmp"
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = f.Sync()
+	}
+	if err := errors.Join(writeErr, syncErr, f.Close()); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := root.Rename(tmp, dest); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // PublishTelemetry commits and pushes only the single privacy-verified telemetry

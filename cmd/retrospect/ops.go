@@ -37,6 +37,42 @@ func (env Env) OpenVault(flagUser, flagDir string) (string, vault.Vault, local.S
 	return user, v, st, nil
 }
 
+// StageCandidatesWithVaultCheck validates incoming rule candidates against any
+// matching live rule in v (inheriting its citations, counterexamples, and watch
+// probes and rejecting combined limit/overlap violations) before staging the
+// entire batch atomically in local state.json.
+func (env Env) StageCandidatesWithVaultCheck(v vault.Vault, defaultOwner string, items []core.Rule) ([]string, error) {
+	if len(items) == 0 {
+		return nil, errors.New("supply at least one candidate rule")
+	}
+	now := time.Now().UTC()
+	prepared := make([]core.Rule, len(items))
+	refs := make([]string, len(items))
+	for i := range items {
+		norm, err := items[i].Normalize(defaultOwner, core.StateCandidate, now)
+		if err != nil {
+			return nil, fmt.Errorf("rule %d: %w", i+1, err)
+		}
+		if v.Root() != "" {
+			live, exists, err := v.Lookup(norm.Owner, norm.Scope, norm.Topic, norm.ID)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				if err := norm.InheritReferences(live); err != nil {
+					return nil, fmt.Errorf("%s: %w", norm.Ref(), err)
+				}
+			}
+		}
+		prepared[i] = norm
+		refs[i] = norm.Ref()
+	}
+	if err := env.Store.StageCandidates(prepared); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
 func detectGitHubLogin(ctx context.Context) string {
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -85,6 +121,9 @@ func (env Env) ScanLocalLogs(ctx context.Context, opts ScanOptions) (ScanSummary
 		}
 		home = h
 	}
+	if canonHome, err := core.CanonicalPath(home); err == nil {
+		home = canonHome
+	}
 	sources := ingest.LocalSources
 	if len(opts.Sources) > 0 {
 		sources = nil
@@ -105,7 +144,9 @@ func (env Env) ScanLocalLogs(ctx context.Context, opts ScanOptions) (ScanSummary
 	res := ScanSummary{HomeDir: home, EnabledSources: slices.Clone(st.EnabledSources), Sources: []ScanSourceSummary{}}
 	cursorScope := "manual"
 	if len(opts.Projects) > 0 {
-		cursorScope = "scoped"
+		projects := slices.Clone(opts.Projects)
+		slices.Sort(projects)
+		cursorScope = "scoped:" + strings.Join(slices.Compact(projects), "\x00")
 	}
 
 	cursorUpdates := map[string]local.FileCursor{}
@@ -137,12 +178,12 @@ func (env Env) ScanLocalLogs(ctx context.Context, opts ScanOptions) (ScanSummary
 			if err := ctx.Err(); err != nil {
 				return ScanSummary{}, err
 			}
-			canonPath, err := core.CanonicalPath(path)
-			if err != nil {
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			info, err := os.Lstat(canonPath)
-			if err != nil || !info.Mode().IsRegular() {
+			canonPath, err := core.CanonicalPath(path)
+			if err != nil || core.PathKey(filepath.Clean(path)) != core.PathKey(canonPath) {
 				continue
 			}
 			stamp := local.FileCursor{Size: info.Size(), ModUnixNano: info.ModTime().UnixNano()}
@@ -159,24 +200,19 @@ func (env Env) ScanLocalLogs(ctx context.Context, opts ScanOptions) (ScanSummary
 				sum.Errors++
 				continue
 			}
-			var filtered []core.Event
-			for _, e := range events {
-				if e.Project == "" && e.Workspace != "" {
-					pid, cached := resolvedWorkspaces[e.Workspace]
+			for i := range events {
+				if events[i].Project == "" && events[i].Workspace != "" {
+					pid, cached := resolvedWorkspaces[events[i].Workspace]
 					if !cached {
-						pid, _ = ingest.DetectProject(ctx, e.Workspace, st.Bindings)
-						resolvedWorkspaces[e.Workspace] = pid
+						pid, _ = ingest.DetectProject(ctx, events[i].Workspace, st.Bindings)
+						resolvedWorkspaces[events[i].Workspace] = pid
 					}
-					e.Project = pid
+					events[i].Project = pid
 				}
-				if len(opts.Projects) > 0 && !slices.Contains(opts.Projects, e.Project) {
-					continue
-				}
-				filtered = append(filtered, e)
 			}
 			var counts local.Counts
-			if len(filtered) > 0 {
-				counts, err = env.Store.AppendEvents(src, "", opts.Projects, filtered)
+			if len(events) > 0 {
+				counts, err = env.Store.AppendEvents(src, "", opts.Projects, events)
 				if err != nil {
 					sum.Errors++
 					continue
@@ -349,9 +385,6 @@ func (env Env) DeliverHostAndCheckout(v vault.Vault, user, org, homeDir, workspa
 			if err := env.Store.ReplaceDeliveries(core.SurfaceCheckoutShared, wsManaged, project, "agy", sharedBundle.Revisions(), now); err != nil {
 				return 0, nil, err
 			}
-			if _, err := env.Store.UpsertBinding(core.ProjectBinding{Path: workspace, Project: project, Traits: traits}); err != nil {
-				return 0, nil, err
-			}
 		}
 	}
 	return active, results, nil
@@ -405,6 +438,13 @@ func (env Env) PersonalMount(ctx context.Context, source, cwd string) (string, e
 	if err != nil {
 		return "", err
 	}
+	// A topic directory slug alone is not proof of project ownership across orgs/forks.
+	bundle.Rules = slices.DeleteFunc(bundle.Rules, func(r core.Rule) bool {
+		return r.Scope == core.ScopeProject && !slices.ContainsFunc(r.Citations, func(c core.Citation) bool {
+			return c.Project == binding.Project
+		})
+	})
+	bundle.ActiveMatched = len(bundle.Rules)
 	if err := env.Store.ReplaceDeliveries(core.SurfaceCheckoutPrivate, "personal:"+binding.Path, binding.Project, source, bundle.Revisions(), time.Now().UTC()); err != nil {
 		return "", err
 	}
@@ -548,11 +588,19 @@ func (env Env) ComputeRecurrence(ctx context.Context, v vault.Vault, owners, pro
 	}
 
 	type turnKey struct{ proj, src, sess, turn string }
+	// Count a turn once. A label outside the delivery window must never
+	// displace a delivered observation, regardless of event order or severity.
+	type phase uint8
+	const (
+		candidate phase = iota
+		undelivered
+		baseline
+		postDelivery
+	)
 	type turnEval struct {
 		outcome   string
 		confirmed bool
-		before    bool
-		delivered bool
+		phase     phase
 	}
 	perPlan := make([]map[turnKey]turnEval, len(plans))
 	for i := range perPlan {
@@ -586,7 +634,24 @@ func (env Env) ComputeRecurrence(ctx context.Context, v vault.Vault, owners, pro
 					continue
 				}
 				isConf := obs.Provenance == core.ProvConfirmed
-				if prev.outcome != "" {
+				window := undelivered
+				if e.Time.Before(pl.appliedAt) {
+					if isConf {
+						window = baseline
+					}
+				} else {
+					_, delivered := local.DeliveredAt(st.Deliveries, canonOf[p], e.Source, pl.health.Revision, e.Time)
+					if !delivered && canonOf[p] != p {
+						_, delivered = local.DeliveredAt(st.Deliveries, p, e.Source, pl.health.Revision, e.Time)
+					}
+					if delivered {
+						window = postDelivery
+					}
+				}
+				if prev.phase > window {
+					continue
+				}
+				if prev.phase == window {
 					if prev.confirmed && !isConf {
 						continue
 					}
@@ -594,16 +659,7 @@ func (env Env) ComputeRecurrence(ctx context.Context, v vault.Vault, owners, pro
 						continue
 					}
 				}
-				_, delivered := local.DeliveredAt(st.Deliveries, canonOf[p], e.Source, pl.health.Revision, e.Time)
-				if !delivered && canonOf[p] != p {
-					_, delivered = local.DeliveredAt(st.Deliveries, p, e.Source, pl.health.Revision, e.Time)
-				}
-				perPlan[i][tk] = turnEval{
-					outcome:   obs.Outcome,
-					confirmed: isConf,
-					before:    e.Time.Before(pl.appliedAt),
-					delivered: delivered,
-				}
+				perPlan[i][tk] = turnEval{outcome: obs.Outcome, confirmed: isConf, phase: window}
 			}
 		}
 	}
@@ -612,17 +668,19 @@ func (env Env) ComputeRecurrence(ctx context.Context, v vault.Vault, owners, pro
 	for i := range plans {
 		h := plans[i].health
 		for _, ev := range perPlan[i] {
-			switch {
-			case ev.outcome == "":
+			switch ev.phase {
+			case candidate:
 				h.WatchCandidates++
-			case ev.before && ev.confirmed:
+			case baseline:
 				h.Before.Record(ev.outcome)
-			case !ev.delivered || ev.before:
+			case undelivered:
 				h.Undelivered++
-			case ev.confirmed:
-				h.Confirmed.Record(ev.outcome)
-			default:
-				h.Estimated.Record(ev.outcome)
+			case postDelivery:
+				if ev.confirmed {
+					h.Confirmed.Record(ev.outcome)
+				} else {
+					h.Estimated.Record(ev.outcome)
+				}
 			}
 		}
 		h.Finish()
@@ -721,10 +779,10 @@ func (env Env) CollectTelemetry(ctx context.Context, v vault.Vault, user, snapsh
 		Rules:          health,
 	}
 	if !from.IsZero() {
-		snap.From = from.UTC().Format(time.RFC3339)
+		snap.From = from.UTC().Format(time.RFC3339Nano)
 	}
 	if !until.IsZero() {
-		snap.Until = until.UTC().Format(time.RFC3339)
+		snap.Until = until.UTC().Format(time.RFC3339Nano)
 	}
 	return snap, snap.VerifySafe()
 }

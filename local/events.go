@@ -1,11 +1,13 @@
 package local
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,8 +36,8 @@ type SessionInfo struct {
 	Events  int    `json:"events"`
 }
 
-// AppendEvents normalizes, deduplicates, and atomically appends events into
-// per-project JSONL files under the writer lock.
+// AppendEvents normalizes, deduplicates, and appends events to per-project
+// JSONL files under the writer lock.
 func (s Store) AppendEvents(source, projectOverride string, allowedProjects []string, items []core.Event) (Counts, error) {
 	var counts Counts
 	if !core.ValidSource(source) {
@@ -67,7 +69,7 @@ func (s Store) AppendEvents(source, projectOverride string, allowedProjects []st
 			if ps := loaded[pid]; ps != nil {
 				return ps, nil
 			}
-			rows, err := s.readProjectRows(pid)
+			rows, err := readEventFile(s.projectEventsPath(pid), true)
 			if err != nil {
 				return nil, err
 			}
@@ -225,40 +227,63 @@ func (s Store) DeleteSession(project, source, session string) error {
 }
 
 func (s Store) readProjectRows(project string) ([]StoredEvent, error) {
-	raw, err := os.ReadFile(s.projectEventsPath(project))
+	rows, err := readEventFile(s.projectEventsPath(project), false)
+	if err != nil {
+		return nil, err
+	}
+	sortStoredEvents(rows)
+	return rows, nil
+}
+
+// Only the writer holding state.lock can distinguish an interrupted append
+// from one in progress. Reuse the validated boundary from the deduplication read.
+func readEventFile(path string, repairTail bool) ([]StoredEvent, error) {
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	rows, _ := parseCompleteJSONLines(raw)
-	sortStoredEvents(rows)
+	rows, end, err := parseCompleteJSONLines(path, raw, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	if repairTail && end < int64(len(raw)) {
+		if err := os.Truncate(path, end); err != nil {
+			return nil, err
+		}
+	}
 	return rows, nil
 }
 
-// parseCompleteJSONLines ignores any incomplete trailing line without '\n' so
-// concurrent lock-free readers never trip on an in-flight writer append.
-func parseCompleteJSONLines(raw []byte) ([]StoredEvent, int64) {
-	lastNL := bytes.LastIndexByte(raw, '\n')
-	if lastNL < 0 {
-		return nil, 0
-	}
-	complete := raw[:lastNL+1]
-	var rows []StoredEvent
-	for len(complete) > 0 {
-		nl := bytes.IndexByte(complete, '\n')
-		line := bytes.TrimSpace(complete[:nl])
-		complete = complete[nl+1:]
-		if len(line) == 0 {
-			continue
+// Only a newline commits a row. Never advance the checkpoint past a bad row.
+func parseCompleteJSONLines(path string, raw []byte, offset int64, rows []StoredEvent) ([]StoredEvent, int64, error) {
+	for {
+		nl := bytes.IndexByte(raw, '\n')
+		if nl < 0 {
+			return rows, offset, nil
 		}
-		var r StoredEvent
-		if json.Unmarshal(line, &r) == nil {
-			rows = append(rows, r)
+		row, err := decodeStoredEvent(path, raw[:nl], offset)
+		if err != nil {
+			return nil, 0, err
 		}
+		rows = append(rows, row)
+		raw = raw[nl+1:]
+		offset += int64(nl + 1)
 	}
-	return rows, int64(lastNL + 1)
+}
+
+func decodeStoredEvent(path string, line []byte, offset int64) (StoredEvent, error) {
+	var row StoredEvent
+	if err := json.Unmarshal(line, &row); err != nil {
+		return row, fmt.Errorf("%s: corrupt event at byte %d: %w", path, offset, err)
+	}
+	if row.Seq <= 0 || row.Project == "" || row.Source == "" || row.Session == "" ||
+		row.Turn == "" || row.ID == "" || row.Time.IsZero() || row.Origin == "" {
+		return row, fmt.Errorf("%s: missing event fields at byte %d", path, offset)
+	}
+	return row, nil
 }
 
 func sortStoredEvents(rows []StoredEvent) {
@@ -286,21 +311,36 @@ func (s Store) ListProjects() ([]string, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(s.projectsDir(), entry.Name()))
+		project, err := firstEventProject(filepath.Join(s.projectsDir(), entry.Name()))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // The last session was deleted after ReadDir.
+		}
 		if err != nil {
-			continue
+			return nil, err
 		}
-		nl := bytes.IndexByte(raw, '\n')
-		if nl <= 0 {
-			continue
-		}
-		var first StoredEvent
-		if json.Unmarshal(bytes.TrimSpace(raw[:nl]), &first) == nil && first.Project != "" && !slices.Contains(projects, first.Project) {
-			projects = append(projects, first.Project)
+		if project != "" && !slices.Contains(projects, project) {
+			projects = append(projects, project)
 		}
 	}
 	slices.Sort(projects)
 	return projects, nil
+}
+
+func firstEventProject(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	line, err := bufio.NewReader(f).ReadBytes('\n')
+	if err == io.EOF {
+		return "", nil // No committed rows yet.
+	}
+	if err != nil {
+		return "", err
+	}
+	row, err := decodeStoredEvent(path, line, 0)
+	return row.Project, err
 }
 
 func (s Store) AllSessions() ([]SessionInfo, error) {
@@ -337,9 +377,9 @@ type Cache struct {
 }
 
 type cachedProject struct {
-	offset  int64
-	modNano int64
-	rows    []StoredEvent
+	info   os.FileInfo
+	offset int64
+	rows   []StoredEvent
 }
 
 func NewCache(store Store) *Cache {
@@ -347,6 +387,8 @@ func NewCache(store Store) *Cache {
 }
 
 func (c *Cache) Events(project string) ([]core.Event, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	rows, err := c.storedRows(project)
 	if err != nil {
 		return nil, err
@@ -358,60 +400,49 @@ func (c *Cache) Events(project string) ([]core.Event, error) {
 	return out, nil
 }
 
+// The caller holds c.mu while using the returned cache slice.
 func (c *Cache) storedRows(project string) ([]StoredEvent, error) {
 	p := c.store.projectEventsPath(project)
-	info, err := os.Stat(p)
+	f, err := os.Open(p)
 	if errors.Is(err, os.ErrNotExist) {
-		c.mu.Lock()
 		delete(c.items, project)
-		c.mu.Unlock()
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cur := c.items[project]
-	if cur != nil && info.Size() == cur.offset && info.ModTime().UnixNano() == cur.modNano {
-		return slices.Clone(cur.rows), nil
-	}
-	f, err := os.Open(p)
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 
-	// Fast delta append when the file only grew since our last read.
-	if cur != nil && info.Size() > cur.offset {
-		if _, seekErr := f.Seek(cur.offset, 0); seekErr == nil {
-			delta := make([]byte, info.Size()-cur.offset)
-			if n, _ := f.Read(delta); n > 0 {
-				added, consumed := parseCompleteJSONLines(delta[:n])
-				if consumed > 0 {
-					cur.rows = append(cur.rows, added...)
-					sortStoredEvents(cur.rows)
-					cur.offset += consumed
-					cur.modNano = info.ModTime().UnixNano()
-					return slices.Clone(cur.rows), nil
-				}
-			}
+	// DeleteSession replaces the file. Even a larger file can be a new
+	// generation, so compare the identity of the handle we actually read.
+	var rows []StoredEvent
+	var offset int64
+	if cur := c.items[project]; cur != nil && os.SameFile(cur.info, info) {
+		if info.Size() == cur.offset && info.ModTime().Equal(cur.info.ModTime()) {
+			return cur.rows, nil
+		}
+		if info.Size() > cur.offset {
+			rows, offset = cur.rows, cur.offset
 		}
 	}
 
-	raw, err := os.ReadFile(p)
+	raw := make([]byte, info.Size()-offset)
+	if _, err := f.ReadAt(raw, offset); err != nil {
+		return nil, fmt.Errorf("%s: read events at byte %d: %w", p, offset, err)
+	}
+	rows, end, err := parseCompleteJSONLines(p, raw, offset, rows)
 	if err != nil {
 		return nil, err
 	}
-	rows, consumed := parseCompleteJSONLines(raw)
-	sortStoredEvents(rows)
-	c.items[project] = &cachedProject{
-		offset:  consumed,
-		modNano: info.ModTime().UnixNano(),
-		rows:    rows,
+	if end > offset {
+		sortStoredEvents(rows)
 	}
-	return slices.Clone(rows), nil
+	c.items[project] = &cachedProject{info: info, offset: end, rows: rows}
+	return rows, nil
 }
 
 func (s Store) Events(project string) ([]core.Event, error) {

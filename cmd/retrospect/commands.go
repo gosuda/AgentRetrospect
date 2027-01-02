@@ -13,6 +13,7 @@ import (
 
 	"github.com/gosuda/AgentRetrospect/core"
 	"github.com/gosuda/AgentRetrospect/ingest"
+	"github.com/gosuda/AgentRetrospect/local"
 	"github.com/gosuda/AgentRetrospect/vault"
 )
 
@@ -179,13 +180,9 @@ func (env Env) cmdRule(ctx context.Context, args []string, in io.Reader, out, di
 			}
 			return json.NewEncoder(out).Encode(map[string]any{"changes": changes})
 		}
-		var stagedRefs []string
-		for _, item := range batch.Items {
-			if err := env.Store.StageCandidate(item); err != nil {
-				return err
-			}
-			norm, _ := item.Normalize(user, core.StateCandidate, time.Now().UTC())
-			stagedRefs = append(stagedRefs, norm.Ref())
+		stagedRefs, err := env.StageCandidatesWithVaultCheck(v, user, batch.Items)
+		if err != nil {
+			return err
 		}
 		return json.NewEncoder(out).Encode(map[string]any{"staged": stagedRefs})
 
@@ -334,10 +331,67 @@ func (env Env) cmdRule(ctx context.Context, args []string, in io.Reader, out, di
 
 func (env Env) cmdObserve(ctx context.Context, args []string, out, diag io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("expected observe subcommand: candidates, record, health, telemetry, or org-report")
+		return errors.New("expected observe subcommand: candidates, record, health, reflect, benchmark, telemetry, or org-report")
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "reflect":
+		f := newFlagSet("observe reflect", diag)
+		project := f.String("project", "", "project ID (required)")
+		source := f.String("source", "", "optional agent source filter")
+		fromStr := f.String("from", "", "inclusive UTC start")
+		untilStr := f.String("until", "", "exclusive UTC end")
+		if err := parseFlags(f, rest); err != nil {
+			return err
+		}
+		if f.NArg() != 0 || !core.ValidID(*project) {
+			return errors.New("supply --project ID and flags only")
+		}
+		if *source != "" && !core.ValidSource(*source) {
+			return errors.New("invalid --source")
+		}
+		from, err := parseOptionalTime(*fromStr)
+		if err != nil {
+			return err
+		}
+		until, err := parseOptionalTime(*untilStr)
+		if err != nil {
+			return err
+		}
+		events, err := env.Store.Events(*project)
+		if err != nil {
+			return err
+		}
+		rep, err := local.ReflectProject(*project, events, *source, from, until)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(rep)
+
+	case "benchmark":
+		f := newFlagSet("observe benchmark", diag)
+		file := f.String("file", "", "local consented labeled JSONL (id, previous_reply, request, outcome/label); defaults to synthetic Korean & English suite")
+		if err := parseFlags(f, rest); err != nil {
+			return err
+		}
+		if f.NArg() != 0 {
+			return errors.New("use observe benchmark [--file PATH]")
+		}
+		var reader io.Reader
+		if *file != "" {
+			fh, err := os.Open(*file)
+			if err != nil {
+				return err
+			}
+			defer fh.Close()
+			reader = fh
+		}
+		rep, err := local.BenchmarkFeedback(reader)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(rep)
+
 	case "candidates":
 		f := newFlagSet("observe candidates", diag)
 		userFlag := f.String("user", "", "rule owner")

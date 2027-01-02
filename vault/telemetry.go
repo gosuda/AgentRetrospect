@@ -99,6 +99,14 @@ func (v Vault) ReadTelemetry(requestedOwners []string, snapshotID string) ([]cor
 		if snap.User != u || snap.SnapshotID+".json" != filepath.Base(chosen) {
 			return nil, fmt.Errorf("snapshot identity mismatch in %s", chosen)
 		}
+		switch snap.SchemaVersion {
+		case 1:
+			// Schema 1 watch-hit counters were not reviewed observations; retain steering totals only.
+			snap.Rules = nil
+		case 2, core.TelemetrySchemaVersion:
+		default:
+			return nil, fmt.Errorf("unsupported telemetry schema %d in %s", snap.SchemaVersion, chosen)
+		}
 		out = append(out, snap)
 	}
 	return out, nil

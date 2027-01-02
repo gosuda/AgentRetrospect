@@ -234,6 +234,55 @@ func (r Rule) CitesEvent(project string, e Event) bool {
 	return false
 }
 
+// InheritReferences unions base's citations, counterexamples, and watch probes
+// into r (preserving non-empty Proof notes) and validates combined limits and
+// disjointness so neither staging nor live activation can silently drop or conflict.
+func (r *Rule) InheritReferences(base Rule) error {
+	mergeCits := func(dst, extra []Citation) []Citation {
+		if len(dst)+len(extra) == 0 {
+			return nil
+		}
+		out := make([]Citation, 0, len(dst)+len(extra))
+		for _, list := range [][]Citation{dst, extra} {
+			for _, c := range list {
+				if idx := slices.IndexFunc(out, c.SameEvent); idx >= 0 {
+					if out[idx].Proof == "" && c.Proof != "" {
+						out[idx].Proof = c.Proof
+					}
+					continue
+				}
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	citations := mergeCits(base.Citations, r.Citations)
+	counters := mergeCits(base.Counterexamples, r.Counterexamples)
+	if len(citations) == 0 || len(citations)+len(counters) > MaxCitations {
+		return fmt.Errorf("merged citations and counterexamples exceed %d", MaxCitations)
+	}
+	for _, ce := range counters {
+		if slices.ContainsFunc(citations, ce.SameEvent) {
+			return errors.New("citations and counterexamples must not reference the same event")
+		}
+	}
+	var watches []string
+	for _, list := range [][]string{base.Watch, r.Watch} {
+		for _, w := range list {
+			if !slices.ContainsFunc(watches, func(x string) bool { return strings.EqualFold(x, w) }) {
+				watches = append(watches, w)
+			}
+		}
+	}
+	if len(watches) > MaxWatchProbes {
+		return fmt.Errorf("merged watch queries exceed %d", MaxWatchProbes)
+	}
+	r.Citations = citations
+	r.Counterexamples = counters
+	r.Watch = watches
+	return nil
+}
+
 func ValidRole(role string) bool {
 	return role == "" || role == RoleImplementer || role == RoleVerifier
 }

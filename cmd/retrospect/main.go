@@ -36,8 +36,8 @@ Commands:
           Search history, inspect turn neighborhoods, read unabridged turns, view token/steering stats, or delete a session.
   rule    <list | stage | accept | drop | promote | candidates | mechanize | personal> [flags]
           Manage locally staged candidates and Git-backed active/mechanized engineering rules.
-  observe <candidates | record | health | telemetry | org-report> [flags]
-          Inspect post-delivery candidates, record reviewed outcomes, check recurrence health, or build org reports.
+  observe <candidates | record | health | reflect | benchmark | telemetry | org-report> [flags]
+          Inspect post-delivery candidates, record reviewed outcomes, reflect privately, benchmark offline heuristics, or build org reports.
   verify  <PR_URL | BASE..HEAD> [--project ID] [--user HANDLE] [--vault DIR]
           Run an intent-blind, context-isolated diff/PR check mounting active falsification probes and counterexamples.
   mcp     --project ID [--user HANDLE] [--vault DIR]
@@ -208,9 +208,25 @@ func (env Env) cmdBind(ctx context.Context, args []string, out, diag io.Writer) 
 			return err
 		}
 	}
+	if len(enableSrc) > 0 && len(splitCSV(enableSrc)) == 0 {
+		return errors.New("--source requires at least one source name")
+	}
+	if len(disableSrc) > 0 && len(splitCSV(disableSrc)) == 0 {
+		return errors.New("--disable-source requires at least one source name")
+	}
 	enList, disList := splitCSV(enableSrc), splitCSV(disableSrc)
-	if len(enList) > 0 || len(disList) > 0 {
-		if err := env.Store.SetSources(enList, disList); err != nil {
+	manual := enList
+	if *autoMode == "on" {
+		// Apply these grants only when the enrollment itself is committed.
+		manual = nil
+		for _, src := range enList {
+			if !core.ValidSource(src) || slices.Contains(disList, src) {
+				return fmt.Errorf("invalid or disabled automation source %q", src)
+			}
+		}
+	}
+	if len(manual) > 0 || len(disList) > 0 {
+		if err := env.Store.SetSources(manual, disList); err != nil {
 			return err
 		}
 	}
@@ -264,13 +280,7 @@ func (env Env) cmdBind(ctx context.Context, args []string, out, diag io.Writer) 
 				return err
 			}
 		}
-		if st.Auto != nil && len(st.Auto.EnabledByAuto) > 0 {
-			_ = env.Store.SetSources(nil, st.Auto.EnabledByAuto)
-		}
-		if err := env.Store.UpdateState(func(s *local.State) error {
-			s.Auto = nil
-			return nil
-		}); err != nil {
+		if err := env.Store.SetAutomation(nil); err != nil {
 			return err
 		}
 	case "on":
@@ -278,7 +288,10 @@ func (env Env) cmdBind(ctx context.Context, args []string, out, diag io.Writer) 
 		if err != nil {
 			return err
 		}
-		u := firstNonEmpty(*user, st.DefaultUser, detectGitHubLogin(ctx))
+		u := firstNonEmpty(*user, st.DefaultUser)
+		if u == "" {
+			u = detectGitHubLogin(ctx)
+		}
 		if !core.ValidSlug(u) || u == *org {
 			return errors.New("--auto on requires a valid member --user distinct from --org")
 		}
@@ -288,17 +301,6 @@ func (env Env) cmdBind(ctx context.Context, args []string, out, diag io.Writer) 
 		}
 		if len(srcs) == 0 {
 			return errors.New("--auto on requires at least one enabled --source")
-		}
-		var newlyEnabled []string
-		for _, s := range srcs {
-			if !slices.Contains(st.EnabledSources, s) {
-				newlyEnabled = append(newlyEnabled, s)
-			}
-		}
-		if len(newlyEnabled) > 0 {
-			if err := env.Store.SetSources(newlyEnabled, nil); err != nil {
-				return err
-			}
 		}
 		var wsPaths []string
 		for _, b := range st.Bindings {
@@ -334,18 +336,12 @@ func (env Env) cmdBind(ctx context.Context, args []string, out, diag io.Writer) 
 			Org: *org, User: u, VaultDir: vDir, Sources: srcs,
 			Traits: splitCSV(traits), Workspaces: wsPaths,
 			Publish: *publish, Estimate: *estimate, Scheduled: scheduled,
-			EnabledByAuto: newlyEnabled, PendingIdle: true, DirtyPublish: *publish,
+			PendingIdle: true, DirtyPublish: *publish,
 		}
-		if err := env.Store.UpdateState(func(s *local.State) error {
-			s.Auto = policy
-			if s.DefaultUser == "" {
-				s.DefaultUser = u
+		if err := env.Store.SetAutomation(policy); err != nil {
+			if scheduled && (st.Auto == nil || !st.Auto.Scheduled) {
+				return errors.Join(err, removeSchedule(ctx, env.Store.Root()))
 			}
-			if s.VaultDir == "" {
-				s.VaultDir = vDir
-			}
-			return nil
-		}); err != nil {
 			return err
 		}
 	default:
@@ -409,6 +405,9 @@ func (env Env) cmdSync(ctx context.Context, args []string, in io.Reader, out, di
 		return errors.New("unexpected positional arguments; run 'retrospect sync --help'")
 	}
 
+	if *dryRun && (*skillsDir != "" || *autoTick || *fileFlag != "" || *stdinFlag) {
+		return errors.New("--dry-run cannot be combined with --skills-dir, --auto-tick, --file or --stdin")
+	}
 	if *skillsDir != "" {
 		return vault.InstallSkills(*skillsDir, "all", in, out)
 	}
@@ -417,6 +416,9 @@ func (env Env) cmdSync(ctx context.Context, args []string, in io.Reader, out, di
 	}
 
 	srcList := splitCSV(sources)
+	if len(sources) > 0 && len(srcList) == 0 {
+		return errors.New("--source requires at least one source name")
+	}
 	projList := splitCSV(projects)
 
 	// Direct single-file or stdin ingestion mode.
@@ -454,7 +456,7 @@ func (env Env) cmdSync(ctx context.Context, args []string, in io.Reader, out, di
 		userHome = h
 	}
 
-	user, v, _, err := env.OpenVault(*userFlag, *vaultFlag)
+	user, v, st, err := env.OpenVault(*userFlag, *vaultFlag)
 	if err != nil {
 		return err
 	}
@@ -523,7 +525,13 @@ func (env Env) cmdSync(ctx context.Context, args []string, in io.Reader, out, di
 		}
 	}
 
-	activeRules, hostTargets, err := env.DeliverHostAndCheckout(v, user, *orgFlag, userHome, workspace, wsProject, splitCSV(traits), *dryRun)
+	selectedTraits := splitCSV(traits)
+	if workspace != "" && len(selectedTraits) == 0 {
+		if b, ok := local.ResolveBinding(st.Bindings, workspace); ok && b.Project == wsProject {
+			selectedTraits = b.Traits
+		}
+	}
+	activeRules, hostTargets, err := env.DeliverHostAndCheckout(v, user, *orgFlag, userHome, workspace, wsProject, selectedTraits, *dryRun)
 	if err != nil {
 		return err
 	}
@@ -568,7 +576,7 @@ func (env Env) cmdSync(ctx context.Context, args []string, in io.Reader, out, di
 			}
 		}
 		if *estimate {
-			if estCount, err = env.EstimateOutcomes(ctx, v, user, evalProjects, srcList, splitCSV(traits), since, nil); err != nil {
+			if estCount, err = env.EstimateOutcomes(ctx, v, user, evalProjects, srcList, selectedTraits, since, nil); err != nil {
 				return err
 			}
 		}
@@ -631,14 +639,17 @@ func (env Env) runAutoTick(ctx context.Context, homeOverride, trunkURL, trunkRef
 	}
 
 	var projects []string
+	var checkouts []core.ProjectBinding
 	for _, ws := range auto.Workspaces {
-		pid, _ := ingest.DetectProject(ctx, ws, st.Bindings)
-		if !core.IsOrgProject(pid, auto.Org) {
-			recordErr("workspace", fmt.Errorf("checkout %s origin changed from %s", ws, auto.Org))
+		b, ok := local.ResolveBinding(st.Bindings, ws)
+		if !ok || b.Exclude || core.PathKey(b.Path) != core.PathKey(ws) || !core.IsOrgProject(b.Project, auto.Org) ||
+			(b.Remote != "" && ingest.RemoteIdentity(ctx, ws) != b.Remote) {
+			recordErr("workspace", fmt.Errorf("checkout %s is no longer bound to the enrolled organization", ws))
 			break
 		}
-		if !slices.Contains(projects, pid) {
-			projects = append(projects, pid)
+		checkouts = append(checkouts, b)
+		if !slices.Contains(projects, b.Project) {
+			projects = append(projects, b.Project)
 		}
 	}
 
@@ -657,9 +668,12 @@ func (env Env) runAutoTick(ctx context.Context, homeOverride, trunkURL, trunkRef
 		pulled, trunkCommit, _, pullErr := v.PullOrgTrunk(ctx, env.Store.GitCacheDir(), trunkURL, trunkRef, vaultPrefix, auto.Org)
 		recordErr("pull", pullErr)
 		if pullErr == nil {
-			for _, ws := range auto.Workspaces {
-				pid, _ := ingest.DetectProject(ctx, ws, st.Bindings)
-				_, _, dErr := env.DeliverHostAndCheckout(v, auto.User, auto.Org, userHome, ws, pid, auto.Traits, false)
+			for _, b := range checkouts {
+				traits := auto.Traits
+				if len(traits) == 0 {
+					traits = b.Traits
+				}
+				_, _, dErr := env.DeliverHostAndCheckout(v, auto.User, auto.Org, userHome, b.Path, b.Project, traits, false)
 				if dErr != nil {
 					recordErr("deliver", dErr)
 					break
@@ -668,7 +682,13 @@ func (env Env) runAutoTick(ctx context.Context, homeOverride, trunkURL, trunkRef
 			if len(failed) == 0 {
 				auto.RefreshedAt = now
 			}
-			stLatest, _ := env.Store.ReadState()
+			stLatest, err := env.Store.ReadState()
+			if err != nil {
+				return err
+			}
+			if stLatest.Auto == nil || stLatest.Auto.Generation != auto.Generation {
+				return errors.New("automation was disabled or reconfigured during tick")
+			}
 			needPub := auto.Publish && pulled && now.Sub(auto.PublishedAt) >= 24*time.Hour && (auto.DirtyPublish || stLatest.LastObservedAt.After(auto.PublishedAt))
 			if needPub {
 				snap, sErr := env.CollectTelemetry(ctx, v, auto.User, "latest", projects, []string{auto.Org}, time.Time{}, time.Time{}, now)
@@ -706,12 +726,11 @@ func (env Env) runAutoTick(ctx context.Context, homeOverride, trunkURL, trunkRef
 	}
 
 	auto.FailedSteps = failed
-	_ = env.Store.UpdateState(func(s *local.State) error {
-		s.Auto = &auto
-		return nil
-	})
-	_ = json.NewEncoder(out).Encode(auto)
-	return errors.Join(stepErrs...)
+	err = env.Store.FinishAutoTick(auto)
+	if err == nil {
+		err = json.NewEncoder(out).Encode(auto)
+	}
+	return errors.Join(append(stepErrs, err)...)
 }
 
 func (env Env) cmdQuery(args []string, out, diag io.Writer) error {

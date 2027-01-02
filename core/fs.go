@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -167,39 +166,26 @@ func renameWithRetry(src, dst string) error {
 
 var ErrLockBusy = errors.New("local state lock busy")
 
-// WithFileLock serializes writers across processes using an exclusive lock file
-// while keeping readers completely lock-free.
-func WithFileLock(lockPath string, timeout time.Duration, fn func() error) error {
+// WithFileLock keeps the path stable. Closing the descriptor (including on
+// process exit) releases ownership; unlinking it would let two writers enter.
+func WithFileLock(lockPath string, timeout time.Duration, fn func() error) (err error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0700); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			release := func() error {
-				closeErr := f.Close()
-				rmErr := os.Remove(lockPath)
-				if errors.Is(rmErr, os.ErrNotExist) {
-					rmErr = nil
-				}
-				return errors.Join(closeErr, rmErr)
-			}
-			runErr := fn()
-			return errors.Join(runErr, release())
+		f, lockErr := tryFileLock(lockPath)
+		if lockErr == nil {
+			defer func() { err = errors.Join(err, f.Close()) }()
+			return fn()
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
+		if lockErr != ErrLockBusy {
+			return lockErr
 		}
-		// Recover orphaned lock files left behind by a killed process (>30s old).
-		// On Windows, os.Remove fails with sharing violation if the holder is still alive.
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 30*time.Second {
-			_ = os.Remove(lockPath)
-		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return ErrLockBusy
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(min(remaining, 15*time.Millisecond))
 	}
 }

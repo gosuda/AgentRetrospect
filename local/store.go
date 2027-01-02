@@ -4,6 +4,7 @@
 package local
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +32,7 @@ type FileCursor struct {
 }
 
 type AutoPolicy struct {
+	Generation    string    `json:"generation"`
 	Org           string    `json:"org"`
 	User          string    `json:"user"`
 	VaultDir      string    `json:"vault_dir"`
@@ -67,7 +69,7 @@ type Store struct {
 	root string
 }
 
-// Open validates and initializes a local store root outside any Git checkout.
+// Open validates a store root outside Git. Only writers create directories.
 func Open(dir string) (Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		base, err := os.UserConfigDir()
@@ -75,9 +77,6 @@ func Open(dir string) (Store, error) {
 			return Store{}, err
 		}
 		dir = filepath.Join(base, "AgentRetrospect")
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return Store{}, err
 	}
 	canon, err := core.CanonicalPath(dir)
 	if err != nil {
@@ -92,9 +91,6 @@ func Open(dir string) (Store, error) {
 		if p == filepath.Dir(p) {
 			break
 		}
-	}
-	if err := os.MkdirAll(filepath.Join(canon, "projects"), 0700); err != nil {
-		return Store{}, err
 	}
 	return Store{root: canon}, nil
 }
@@ -225,22 +221,88 @@ func (s Store) SetDefaults(user, vaultDir string) error {
 	})
 }
 
-func (s Store) SetSources(enable []string, disable []string) error {
-	for _, src := range append(slices.Clone(enable), disable...) {
-		if !core.ValidSource(src) {
-			return fmt.Errorf("invalid source %q", src)
-		}
-	}
-	return s.UpdateState(func(st *State) error {
-		for _, src := range enable {
-			if !slices.Contains(st.EnabledSources, src) {
-				st.EnabledSources = append(st.EnabledSources, src)
+func (st *State) changeSources(enable, disable []string) error {
+	for _, names := range [][]string{enable, disable} {
+		for _, src := range names {
+			if !core.ValidSource(src) {
+				return fmt.Errorf("invalid source %q", src)
 			}
 		}
-		st.EnabledSources = slices.DeleteFunc(st.EnabledSources, func(existing string) bool {
-			return slices.Contains(disable, existing)
-		})
-		slices.Sort(st.EnabledSources)
+	}
+	for _, src := range enable {
+		if !slices.Contains(st.EnabledSources, src) {
+			st.EnabledSources = append(st.EnabledSources, src)
+		}
+	}
+	st.EnabledSources = slices.DeleteFunc(st.EnabledSources, func(src string) bool {
+		return slices.Contains(disable, src)
+	})
+	slices.Sort(st.EnabledSources)
+	return nil
+}
+
+func (s Store) SetSources(enable, disable []string) error {
+	return s.UpdateState(func(st *State) error {
+		if err := st.changeSources(enable, disable); err != nil {
+			return err
+		}
+		// An explicit choice takes ownership back from automation.
+		if st.Auto != nil {
+			st.Auto.EnabledByAuto = slices.DeleteFunc(st.Auto.EnabledByAuto, func(src string) bool {
+				return slices.Contains(enable, src) || slices.Contains(disable, src)
+			})
+		}
+		return nil
+	})
+}
+
+// SetAutomation replaces the enrollment and its source grants in one state write.
+// A nil policy revokes only the sources granted by the previous enrollment.
+func (s Store) SetAutomation(policy *AutoPolicy) error {
+	return s.UpdateState(func(st *State) error {
+		if st.Auto != nil {
+			if err := st.changeSources(nil, st.Auto.EnabledByAuto); err != nil {
+				return err
+			}
+		}
+		st.Auto = nil
+		if policy == nil {
+			return nil
+		}
+		next := *policy
+		next.Generation = rand.Text()
+		next.EnabledByAuto = nil
+		for _, src := range next.Sources {
+			if !slices.Contains(st.EnabledSources, src) {
+				next.EnabledByAuto = append(next.EnabledByAuto, src)
+			}
+		}
+		if err := st.changeSources(next.EnabledByAuto, nil); err != nil {
+			return err
+		}
+		st.Auto = &next
+		if st.DefaultUser == "" {
+			st.DefaultUser = next.User
+		}
+		if st.VaultDir == "" {
+			st.VaultDir = next.VaultDir
+		}
+		return nil
+	})
+}
+
+// FinishAutoTick commits progress, never a stale copy of the user's policy.
+func (s Store) FinishAutoTick(tick AutoPolicy) error {
+	return s.UpdateState(func(st *State) error {
+		current := st.Auto
+		if current == nil || current.Generation != tick.Generation {
+			return errors.New("automation was disabled or reconfigured during tick")
+		}
+		current.RefreshedAt = tick.RefreshedAt
+		current.PublishedAt = tick.PublishedAt
+		current.PendingIdle = tick.PendingIdle
+		current.DirtyPublish = tick.DirtyPublish
+		current.FailedSteps = tick.FailedSteps
 		return nil
 	})
 }
@@ -308,35 +370,44 @@ func ResolveBinding(bindings []core.ProjectBinding, rawPath string) (core.Projec
 
 // StageCandidate stores an unapproved rule candidate locally without touching Git.
 func (s Store) StageCandidate(r core.Rule) error {
-	norm, err := r.Normalize(r.Owner, core.StateCandidate, time.Now().UTC())
-	if err != nil {
-		return err
+	return s.StageCandidates([]core.Rule{r})
+}
+
+// StageCandidates validates and merges an entire batch of unapproved rule
+// candidates atomically, rejecting invalid reference unions without partial writes.
+func (s Store) StageCandidates(batch []core.Rule) error {
+	if len(batch) == 0 {
+		return errors.New("supply at least one candidate rule")
+	}
+	now := time.Now().UTC()
+	normalized := make([]core.Rule, len(batch))
+	for i := range batch {
+		norm, err := batch[i].Normalize(batch[i].Owner, core.StateCandidate, now)
+		if err != nil {
+			return fmt.Errorf("rule %d: %w", i+1, err)
+		}
+		normalized[i] = norm
 	}
 	return s.UpdateState(func(st *State) error {
-		for i := range st.Candidates {
-			c := st.Candidates[i]
-			if c.Owner == norm.Owner && c.Scope == norm.Scope && c.Topic == norm.Topic && c.ID == norm.ID {
-				// Merge union of citations and watch probes when restaging same ID.
-				for _, cit := range c.Citations {
-					if !slices.ContainsFunc(norm.Citations, cit.SameEvent) && len(norm.Citations)+len(norm.Counterexamples) < core.MaxCitations {
-						norm.Citations = append(norm.Citations, cit)
+		next := slices.Clone(st.Candidates)
+		for _, norm := range normalized {
+			mergedExisting := false
+			for i := range next {
+				c := next[i]
+				if c.Owner == norm.Owner && c.Scope == norm.Scope && c.Topic == norm.Topic && c.ID == norm.ID {
+					if err := norm.InheritReferences(c); err != nil {
+						return fmt.Errorf("%s: %w", norm.Ref(), err)
 					}
+					next[i] = norm
+					mergedExisting = true
+					break
 				}
-				for _, ce := range c.Counterexamples {
-					if !slices.ContainsFunc(norm.Counterexamples, ce.SameEvent) && !slices.ContainsFunc(norm.Citations, ce.SameEvent) && len(norm.Citations)+len(norm.Counterexamples) < core.MaxCitations {
-						norm.Counterexamples = append(norm.Counterexamples, ce)
-					}
-				}
-				for _, w := range c.Watch {
-					if !slices.ContainsFunc(norm.Watch, func(x string) bool { return strings.EqualFold(x, w) }) && len(norm.Watch) < core.MaxWatchProbes {
-						norm.Watch = append(norm.Watch, w)
-					}
-				}
-				st.Candidates[i] = norm
-				return nil
+			}
+			if !mergedExisting {
+				next = append(next, norm)
 			}
 		}
-		st.Candidates = append(st.Candidates, norm)
+		st.Candidates = next
 		return nil
 	})
 }

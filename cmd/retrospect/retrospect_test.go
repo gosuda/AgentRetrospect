@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -249,6 +250,8 @@ func TestProposalScrubbingPRVerificationAndGitSync(t *testing.T) {
 	calls := 0
 	mockGH := func(_ context.Context, _ int, args ...string) ([]byte, error) {
 		switch {
+		case args[0] == "pr" && args[1] == "list":
+			return json.Marshal([]prMeta{{Number: 7, BaseRefOID: baseOID, HeadRefOID: headOID, State: "OPEN"}})
 		case args[0] == "pr" && args[1] == "view":
 			calls++
 			return json.Marshal(prMeta{Number: 7, BaseRefOID: baseOID, HeadRefOID: headOID, State: "OPEN"})
@@ -270,6 +273,41 @@ func TestProposalScrubbingPRVerificationAndGitSync(t *testing.T) {
 	})
 	if err != nil || calls != 2 || !strings.Contains(repBody, "Verdict: revise") {
 		t.Fatalf("PR verify failed: path=%s calls=%d err=%v", repPath, calls, err)
+	}
+
+	// A retargeted PR can keep its head while changing the diff.
+	oldReport, err := os.ReadFile(repPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, move := range []string{"base", "head", "unchanged"} {
+		want := 1
+		switch move {
+		case "base":
+			baseOID = strings.Repeat("d", 40)
+		case "head":
+			headOID = strings.Repeat("e", 40)
+		case "unchanged":
+			want = 0
+		}
+		n, err := VerifyOpenOrgPRs(t.Context(), v, "gosuda", []string{proj}, store.ReviewsDir(), mockGH, func(_ context.Context, prompt string) (string, error) {
+			if !strings.Contains(prompt, "base "+baseOID+" head "+headOID) {
+				t.Fatal("verifier received the wrong revision")
+			}
+			return "Verdict: revise (io.go:1 unchecked write)", nil
+		})
+		if err != nil || n != want {
+			t.Fatalf("%s: verified %d, want %d: %v", move, n, want, err)
+		}
+		_, cached, err := VerifyGitHubPR(t.Context(), v, []string{"gosuda"}, "https://github.com/gosuda/portal-tunnel/pull/7", store.ReviewsDir(), mockGH, func(context.Context, string) (string, error) {
+			return "", errors.New("scheduled report was not reused")
+		})
+		if err != nil || !strings.Contains(cached, baseOID) || !strings.Contains(cached, headOID) {
+			t.Fatalf("%s returned stale report: %s, %v", move, cached, err)
+		}
+	}
+	if original, err := os.ReadFile(repPath); err != nil || !bytes.Equal(original, oldReport) {
+		t.Fatalf("lost previous revision: %v", err)
 	}
 
 	// Blobless bare-Git pull & single-blob telemetry publish test.
@@ -329,6 +367,99 @@ func TestProposalScrubbingPRVerificationAndGitSync(t *testing.T) {
 	pubJSON := gitExec(t, userBare, "show", landRef+":corp/retrospect-insights/alice/telemetry/latest.json")
 	if strings.Contains(pubJSON, "secretuser") || strings.Contains(pubJSON, "Delete stateless wrappers") {
 		t.Fatalf("published telemetry leaked private path or rule prose: %s", pubJSON)
+	}
+}
+
+func TestRecurrencePrioritizesDeliveredEventsWithinTurn(t *testing.T) {
+	s, err := local.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSources([]string{"codex"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	r := core.Rule{
+		Owner: "alice", Scope: core.ScopeGlobal, Topic: "storage", ID: "writes",
+		Title: "Propagate errors", Impact: "correctness", Rule: "Check writes.",
+		Rejected: "Dropping errors.", Trigger: "Writing bytes.", Verify: "Use a failing writer.",
+		AppliedAt: base.Format(time.RFC3339),
+		Citations: []core.Citation{{Project: "app", Source: "codex", Session: "training", Turn: "t", EventID: "c"}},
+	}
+	if _, err := v.Upsert(r.Owner, []core.Rule{r}, vault.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rev := r.Revision()
+	start, end := base.Add(time.Minute), base.Add(2*time.Minute)
+	if err := s.ReplaceDeliveries(core.SurfaceMCP, "mcp", "app", "codex", []string{rev}, start); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceDeliveries(core.SurfaceMCP, "mcp", "app", "codex", nil, end); err != nil {
+		t.Fatal(err)
+	}
+	var events []core.Event
+	var observations []core.Observation
+	add := func(turn, id string, at time.Time, outcome string) {
+		events = append(events, core.Event{Project: "app", Session: "s", Turn: turn, ID: id, Time: at, Origin: core.OriginHuman, Content: "Check the error."})
+		observations = append(observations, core.Observation{
+			Project: "app", Source: "codex", Session: "s", Turn: turn, EventID: id, Revision: rev,
+			Provenance: core.ProvConfirmed, Outcome: outcome, ObservedAt: end,
+		})
+	}
+	add("first", "a", start.Add(-time.Nanosecond), core.OutcomeViolation)
+	add("first", "b", start, core.OutcomeOK)
+	add("last", "c", end.Add(-time.Nanosecond), core.OutcomeOK)
+	add("last", "d", end, core.OutcomeViolation)
+	add("both", "e", start, core.OutcomeOK)
+	add("both", "f", end.Add(-time.Second), core.OutcomeViolation)
+	add("gap", "g", end, core.OutcomeViolation)
+	if _, err := s.AppendEvents("codex", "", nil, events); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range observations {
+		if err := s.RecordObservation(o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := Env{Store: s}
+	items, err := env.ComputeRecurrence(t.Context(), v, []string{"alice"}, []string{"app"}, time.Time{}, time.Time{})
+	if err != nil || len(items) != 1 {
+		t.Fatal(items, err)
+	}
+	h := items[0]
+	if h.Confirmed.OK != 2 || h.Confirmed.Violations != 1 || h.Undelivered != 1 || h.Confirmed.Relevant != 3 {
+		t.Fatalf("incorrect delivery precedence: %+v", h)
+	}
+}
+
+func TestOrgReportRejectsDifferentSubsecondWindows(t *testing.T) {
+	s, err := local.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := Env{Store: s}
+	base := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, user := range []string{"alice", "bob"} {
+		from := base.Add(time.Duration(i+1) * time.Nanosecond)
+		until := base.Add(900 * time.Millisecond)
+		snap, err := env.CollectTelemetry(t.Context(), v, user, "latest", []string{"app"}, nil, from, until, base.Add(time.Hour))
+		if err != nil || snap.From != from.Format(time.RFC3339Nano) || snap.Until != "2025-01-01T00:00:00.9Z" {
+			t.Fatalf("window lost precision: %+v, %v", snap, err)
+		}
+		if _, err := v.WriteTelemetry(snap, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := v.OrgReport("gosuda", []string{"alice", "bob"}, "latest"); err == nil || !strings.Contains(err.Error(), "differing telemetry windows") {
+		t.Fatalf("mismatched windows accepted: %v", err)
 	}
 }
 
@@ -407,13 +538,24 @@ func TestMonorepoSubprojectPersonalMountAndIncrementalScan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Sync checkout: shared AGENTS.md must receive gosuda org rule ONLY, never alice's private rule.
-	runCLI(t, home, "", "sync", "--user", "alice", "--vault", vaultDir, "--user-home", userHome, "--workspace", subProj, "--trait", "go", "--offline")
+	_, err = v.Upsert("gosuda", []core.Rule{{
+		Scope: core.ScopeTrait, Topic: "go", ID: "go-errors",
+		Title: "Check Go errors", Impact: "correctness",
+		Rule: "Propagate errors.", Rejected: "Swallowed errors.",
+		Trigger: "Writing Go.", Verify: "Check return paths.",
+		Citations: []core.Citation{{Project: "//net/portal-tunnel", Source: "codex", Session: "mono-s1", Turn: "record-2", EventID: "record-2"}},
+	}}, vault.UpsertOptions{Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync inherits bound traits but never shares private member rules.
+	runCLI(t, home, "", "sync", "--user", "alice", "--vault", vaultDir, "--user-home", userHome, "--workspace", subProj, "--offline")
 	sharedAgents, err := os.ReadFile(filepath.Join(subProj, "AGENTS.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(sharedAgents), "org-rule") || strings.Contains(string(sharedAgents), "private-mux-rule") {
+	if !strings.Contains(string(sharedAgents), "org-rule") || !strings.Contains(string(sharedAgents), "go-errors") || strings.Contains(string(sharedAgents), "private-mux-rule") {
 		t.Fatalf("shared AGENTS.md leaked private member rule or missed org rule:\n%s", sharedAgents)
 	}
 
@@ -427,5 +569,190 @@ func TestMonorepoSubprojectPersonalMountAndIncrementalScan(t *testing.T) {
 	gitExec(t, monoRoot, "remote", "set-url", "origin", "https://github.com/evil/fork.git")
 	if _, err := env.PersonalMount(t.Context(), "codex", subPkg); err == nil {
 		t.Fatal("PersonalMount succeeded after checkout remote origin changed")
+	}
+}
+
+func TestStageChecksCombinedReferencesAgainstLiveVault(t *testing.T) {
+	home := t.TempDir()
+	vaultDir := t.TempDir()
+	store, err := local.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.Open(vaultDir, filepath.Join(home, "projects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := Env{Store: store, Cache: local.NewCache(store)}
+
+	baseRule := func(id string) core.Rule {
+		return core.Rule{
+			Owner: "alice", Scope: core.ScopeGlobal, Topic: "storage", ID: id,
+			Title: "Keep writes atomic", Impact: "reliability",
+			Rule: "Commit the batch as one unit.", Rejected: "Publishing partial results.",
+			Trigger: "Updating multiple rows.", Verify: "Interrupt write and inspect snapshot.",
+			Citations: []core.Citation{{Project: "github.com/gosuda/app", Source: "codex", Session: "s", Turn: "t", EventID: "orig"}},
+		}
+	}
+	live := baseRule("batch")
+	live.Watch = []string{"commit"}
+	if _, err := v.Upsert("alice", []core.Rule{live}, vault.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	conflict := baseRule("batch")
+	conflict.Citations[0].EventID = "new"
+	conflict.Counterexamples = live.Citations
+
+	tooMany := baseRule("batch")
+	tooMany.Citations = nil
+	for i := range core.MaxCitations {
+		cit := live.Citations[0]
+		cit.EventID = "ev-" + string(rune('a'+(i%26))) + "-" + strings.Repeat("x", i/26+1)
+		tooMany.Citations = append(tooMany.Citations, cit)
+	}
+
+	tooManyWatches := baseRule("batch")
+	tooManyWatches.Watch = []string{"one", "two", "three", "four", "five", "six", "seven", "eight"}
+
+	for _, bad := range []core.Rule{conflict, tooMany, tooManyWatches} {
+		if _, err := env.StageCandidatesWithVaultCheck(v, "alice", []core.Rule{baseRule("other"), bad}); err == nil {
+			t.Fatalf("accepted invalid union against live rule: %+v", bad)
+		}
+	}
+	if st, err := store.ReadState(); err != nil || len(st.Candidates) != 0 {
+		t.Fatalf("failed batch left partial staged candidates: %+v, %v", st.Candidates, err)
+	}
+
+	withProof := baseRule("batch")
+	const proof = "run go test ./storage"
+	withProof.Citations[0].Proof = proof
+	if _, err := env.StageCandidatesWithVaultCheck(v, "alice", []core.Rule{withProof}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.ReadState()
+	if err != nil || len(st.Candidates) != 1 || len(st.Candidates[0].Citations) != 1 || st.Candidates[0].Citations[0].Proof != proof {
+		t.Fatalf("staged update lost proof or duplicated citation: %+v, %v", st.Candidates, err)
+	}
+}
+
+func TestScanExplicitSourceSymlinkForcedReplayWorkspaceMappingAndReflect(t *testing.T) {
+	writeLog := func(root, rel, data string) string {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	wsDir := t.TempDir()
+	cwdJSON, _ := json.Marshal(wsDir)
+	rollout := `{"type":"session_meta","timestamp":"2027-01-02T01:00:00Z","payload":{"id":"first","cwd":` + string(cwdJSON) + `}}
+{"type":"event_msg","timestamp":"2027-01-02T01:00:01Z","payload":{"type":"agent_message","message":"I added a wrapper."}}
+{"type":"event_msg","timestamp":"2027-01-02T01:00:02Z","payload":{"type":"user_message","message":"Remove that wrapper."}}`
+
+	// 1. Explicit --source validation & no consent expansion.
+	home1, userHome1 := t.TempDir(), t.TempDir()
+	writeLog(userHome1, ".codex/sessions/rollout.jsonl", rollout)
+	writeLog(userHome1, ".codex/sessions/history.jsonl", "not a rollout")
+	writeLog(userHome1, ".claude/projects/app/session.jsonl", `{"type":"user","sessionId":"s","uuid":"u","cwd":"/work/app","timestamp":"2027-01-01T00:00:00Z","message":{"content":"private"}}`)
+	for _, bad := range []string{"", " , ", "codex,INVALID!"} {
+		t.Setenv("RETROSPECT_HOME", home1)
+		if err := run(t.Context(), []string{"sync", "--offline", "--user-home", userHome1, "--enable-detected", "--source", bad}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+			t.Fatalf("accepted invalid --source %q", bad)
+		}
+	}
+	var scanRes ScanSummary
+	if err := json.Unmarshal([]byte(runCLI(t, home1, "", "sync", "--offline", "--user-home", userHome1, "--enable-detected", "--source", "codex,codex")), &scanRes); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(scanRes.EnabledSources, []string{"codex"}) || len(scanRes.Sources) != 1 || scanRes.TotalAdded != 2 {
+		t.Fatalf("unexpected scoped source scan: %+v", scanRes)
+	}
+
+	// Verify CLI 'observe reflect' & 'observe benchmark' on the imported project.
+	projSlug := core.ProjectSlug(wsDir)
+	var refl local.ReflectionReport
+	if err := json.Unmarshal([]byte(runCLI(t, home1, "", "observe", "reflect", "--project", projSlug)), &refl); err != nil {
+		t.Fatal(err)
+	}
+	if refl.Prompts["possible_correction/abstraction"] == nil {
+		t.Fatalf("expected abstraction correction prompt in reflection: %+v", refl)
+	}
+	var bench local.BenchmarkReport
+	if err := json.Unmarshal([]byte(runCLI(t, home1, "", "observe", "benchmark")), &bench); err != nil || bench.Total != 24 {
+		t.Fatalf("unexpected benchmark CLI output: %+v, %v", bench, err)
+	}
+
+	// 2. Failed forced replay invalidates checkpoint so next ordinary scan retries even with identical mtime/size.
+	home2, userHome2 := t.TempDir(), t.TempDir()
+	store2, err := local.Open(home2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2 := Env{Store: store2, Cache: local.NewCache(store2)}
+	logPath := writeLog(userHome2, ".codex/sessions/rollout.jsonl", rollout)
+	origInfo, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := env2.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome2, EnableDetected: true}); err != nil || r.TotalAdded != 2 {
+		t.Fatalf("initial scan2 failed: %+v, %v", r, err)
+	}
+	overwriteSameStamp := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(logPath, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(logPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	overwriteSameStamp(strings.Repeat("!", len(rollout)))
+	if r, err := env2.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome2, Force: true}); err != nil || len(r.Sources) != 1 || r.Sources[0].Errors != 1 {
+		t.Fatalf("expected error on corrupt forced replay: %+v, %v", r, err)
+	}
+	overwriteSameStamp(strings.Replace(rollout, "first", "other", 1))
+	if r, err := env2.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome2, Force: false}); err != nil || r.TotalAdded != 2 {
+		t.Fatalf("stale cursor hid replacement after failed forced scan: %+v, %v", r, err)
+	}
+
+	// 3. Scoped scan checks final ProjectBinding mapping and leaves manual scan cursor unpoisoned.
+	home3, userHome3 := t.TempDir(), t.TempDir()
+	store3, err := local.Open(home3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store3.UpsertBinding(core.ProjectBinding{Path: wsDir, Project: "private-local-app", Remote: "github.com/gosuda/app"}); err != nil {
+		t.Fatal(err)
+	}
+	env3 := Env{Store: store3, Cache: local.NewCache(store3)}
+	writeLog(userHome3, ".codex/sessions/rollout.jsonl", rollout)
+	if r, err := env3.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome3, EnableDetected: true, Projects: []string{"github.com/gosuda/app"}}); err != nil || len(r.Sources) != 1 || r.Sources[0].Skipped != 2 || r.TotalAdded != 0 {
+		t.Fatalf("mapped private session was not skipped in org scan: %+v, %v", r, err)
+	}
+	if r, err := env3.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome3}); err != nil || r.TotalAdded != 2 {
+		t.Fatalf("manual scan lost mapped session: %+v, %v", r, err)
+	}
+
+	// 4. Symlinked transcripts never authorize collection.
+	home4, userHome4 := t.TempDir(), t.TempDir()
+	store4, err := local.Open(home4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env4 := Env{Store: store4, Cache: local.NewCache(store4)}
+	extTarget := writeLog(t.TempDir(), "secret.jsonl", rollout)
+	sessDir := filepath.Join(userHome4, ".codex", "sessions")
+	if err := os.MkdirAll(sessDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extTarget, filepath.Join(sessDir, "linked.jsonl")); err == nil {
+		if r, err := env4.ScanLocalLogs(t.Context(), ScanOptions{HomeDir: userHome4, EnableDetected: true}); err != nil || len(r.EnabledSources) != 0 || r.TotalAdded != 0 {
+			t.Fatalf("symlinked transcript authorized collection: %+v, %v", r, err)
+		}
 	}
 }

@@ -1,7 +1,9 @@
 package core
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -102,6 +104,62 @@ func TestWordQueryUnicodeOrderAndPrefixes(t *testing.T) {
 	}
 }
 
+func TestFileLockReleasedOnProcessExit(t *testing.T) {
+	const variable = "RETROSPECT_TEST_CHILD_LOCK"
+	if path := os.Getenv(variable); path != "" {
+		err := WithFileLock(path, 0, func() error {
+			// Exit without running the deferred release.
+			os.Exit(23)
+			return nil
+		})
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "state.lock")
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFileLockReleasedOnProcessExit$")
+	child.Env = append(os.Environ(), variable+"="+path)
+	var exit *exec.ExitError
+	if output, err := child.CombinedOutput(); !errors.As(err, &exit) || exit.ExitCode() != 23 {
+		t.Fatalf("child did not acquire lock: %s, %v", output, err)
+	}
+	target := filepath.Join(filepath.Dir(path), "recovered")
+	if err := WithFileLock(path, 0, func() error {
+		return os.WriteFile(target, []byte("committed"), 0600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "committed" {
+		t.Fatalf("next writer could not commit: %q, %v", b, err)
+	}
+}
+
+func TestLiveLockDoesNotExpire(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.lock")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	aborted := errors.New("writer aborted")
+	err := WithFileLock(path, 0, func() error {
+		err := WithFileLock(path, 20*time.Millisecond, func() error {
+			t.Fatal("second writer entered the critical section")
+			return nil
+		})
+		if !errors.Is(err, ErrLockBusy) {
+			t.Fatalf("contended lock: %v", err)
+		}
+		return aborted
+	})
+	if !errors.Is(err, aborted) {
+		t.Fatalf("writer error: %v", err)
+	}
+	if err := WithFileLock(path, 0, func() error { return aborted }); !errors.Is(err, aborted) {
+		t.Fatalf("failed writer retained lock: %v", err)
+	}
+}
+
 func TestAtomicWriteAndFileLock(t *testing.T) {
 	dir := t.TempDir()
 	target, err := ConfinePath(dir, "sub", "state.json")
@@ -121,5 +179,52 @@ func TestAtomicWriteAndFileLock(t *testing.T) {
 	raw, err := os.ReadFile(target)
 	if err != nil || string(raw) != `{"ok":true}` {
 		t.Fatalf("unexpected written file: %q, %v", raw, err)
+	}
+}
+
+func TestClassifyFeedbackRequiresCompatibleContext(t *testing.T) {
+	for _, tc := range []struct{ reply, request, want string }{
+		{"I added a wrapper.", "Remove that extra layer.", OutcomeViolation},
+		{"I removed the wrapper.", "Remove that extra layer.", OutcomeUncertain},
+		{"I added a dependency.", "Remove that extra layer.", OutcomeUncertain},
+		{"Should I add a wrapper?", "Remove that extra layer.", OutcomeUncertain},
+		{"", "Remove the wrapper again.", OutcomeUncertain},
+		{"I didn't remove the wrapper.", "Nice work removing the wrapper!", OutcomeUncertain},
+		{"I added a wrapper.", "Nice work removing the wrapper!", OutcomeUncertain},
+		{"I removed the wrapper.", "Nice work removing the wrapper!", OutcomeOK},
+		{"I restored the wrapper.", "Great job, but undo that.", OutcomeUncertain},
+		{"I added a wrapper.", "Do we really need this wrapper?", OutcomeUncertain},
+		{"wrapper를 추가했어.", "이 wrapper 제거해.", OutcomeViolation},
+		{"wrapper를 제거했어.", "wrapper 제거 잘했어.", OutcomeOK},
+		{"wrapper를 도입했어.", "이번엔 외부 호환 때문에 필요해.", OutcomeException},
+		{"wrapper를 추가했어.", "이 wrapper는 좀 그런데.", OutcomeUncertain},
+		{"wrapper를 도입했어.", "기존 wrapper 관련 테스트 확인해.", OutcomeUnrelated},
+		{"I kept the wrapper.", "We intentionally repeat the call here.", OutcomeException},
+		{"테스트를 추가했습니다.", "의도적으로 반복한 거야.", OutcomeException},
+		{"I added a wrapper.", "Translate 'Remove that wrapper' into Korean.", OutcomeUnrelated},
+		{"I added a wrapper.", "> Remove the wrapper\nWhich issue was this from?", OutcomeUnrelated},
+		{"wrapper를 추가했어.", "문서의 “wrapper 제거해”를 검색해줘.", OutcomeUnrelated},
+		{"I added a wrapper.", "```text\nRemove that wrapper.\n```", OutcomeUnrelated},
+		{"I removed the wrapper.", "Please respond in Korean. Great job!", OutcomeUnrelated},
+		{"래퍼를 제거했어.", "한국어로 짧게 대답해. 잘했어.", OutcomeUnrelated},
+	} {
+		if got := ClassifyFeedback(tc.reply, tc.request); got != tc.want {
+			t.Errorf("%q -> %q: got %q, want %q", tc.reply, tc.request, got, tc.want)
+		}
+	}
+}
+
+func TestFeedbackSeparatesPermissionAndChangedRequirements(t *testing.T) {
+	for _, q := range []string{"OK", "Sounds good", "LGTM", "Approved", "좋아", "네", "진행해", "좋아요, 진행해줘."} {
+		h := ReviewFeedback("I removed the wrapper.", q)
+		if h.Outcome != OutcomeUnrelated || !h.Approval || h.Decision != "" {
+			t.Errorf("permission %q became a practice: %+v", q, h)
+		}
+	}
+	for _, q := range []string{"Compatibility is no longer required.", "이제 하위 호환성 유지할 필요 없어."} {
+		h := ReviewFeedback("I preserved backward compatibility.", q)
+		if h.Outcome != OutcomeUncertain || !h.Constraint || h.Decision != "remove" || h.Topic != "compatibility" {
+			t.Errorf("new requirement %q treated as a confirmed violation: %+v", q, h)
+		}
 	}
 }

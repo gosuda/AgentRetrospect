@@ -8,7 +8,7 @@ Git history shows what shipped; the reasons an approach was rejected, an externa
 
 1. **Zero-DB Local Evidence Store (`<RETROSPECT_HOME>/`)**:
    - Normalizes and secret-redacts transcripts from **Codex, Claude Code, Cursor, Antigravity CLI (`agy`), Oh My Pi (`omp`), OpenCode, and canonical JSONL** into append-only per-project streams (`projects/<hash>.jsonl`) paired with an atomically replaced `state.json`.
-   - Readers (`query`, `mcp`) run **completely lock-free** with sub-millisecond incremental offset caching; writers synchronize via a short-lived advisory lockfile (`state.lock`).
+   - Readers (`query`, `mcp`) do not block writers. Writers hold an OS lock on `state.lock`; the file remains after the lock is released. An interrupted final JSONL record is discarded on the next append. Corrupt complete records cause an error.
    - Synthetic review dumps, IDE context blocks, and system reminders are classified once at ingestion (`origin: "system"`) so they never pollute human steering counts or rule evaluations.
 2. **1-Rule = 1-JSON Git Vault (`<vault>/<owner>/{global,traits,projects}/<topic>/<id>.json`)**:
    - Unapproved rule candidates live exclusively in local `state.json` (`candidates`)—never creating untracked `.staging/` files in Git.
@@ -35,6 +35,10 @@ retrospect bind . --user gosunuts --source codex,claude,agy --trait go
 retrospect sync --workspace . --offline
 ```
 
+Use `bind` to change collection exclusions and persistent checkout traits. `sync --workspace` uses the binding without replacing it; `--trait` on `sync` applies to that run only. `bind --auto off` revokes only sources enabled by automation.
+
+`sync --dry-run` previews host and checkout changes without importing logs or publishing. It cannot be combined with `--file`, `--stdin`, `--skills-dir`, or `--auto-tick`.
+
 Search causal turn neighborhoods (`prior_request`, `previous_reply`, `request`, `last_reply`, `next_request`) across languages using unordered Unicode words and `stem*` prefixes:
 
 ```sh
@@ -52,7 +56,7 @@ retrospect query --project github.com/gosuda/portal-tunnel --stats
 | `retrospect sync` | Incrementally scan local agent logs (or `--file` / `--stdin`), pull org rules bloblessly from `gosuda/0`, render host/checkout rules + bundled skills, and optionally `--propose`, `--estimate`, `--verify-prs`, or `--publish` privacy-safe aggregates to `gosuda/1`. |
 | `retrospect query` | Search messages, turn neighborhoods (`--context`), unabridged turns (`--turn`), session pages (`--sessions`), random samples (`--sample`), token/steering metrics (`--stats`), or `--delete-session`. |
 | `retrospect rule` | Manage rule lifecycle: `list` (`--staged`, `--role verifier`, `--format markdown`), `stage`, `accept`, `drop`, `candidates`, `promote`, `mechanize`, and `personal` (private checkout mount). |
-| `retrospect observe` | Close the feedback loop: `candidates` (post-approval `Watch` hits + delivery timestamps), `record` (`violation \| ok \| exception \| unrelated \| uncertain`), `health`, `telemetry`, and `org-report`. |
+| `retrospect observe` | Close the feedback loop: `candidates` (post-approval `Watch` hits + delivery timestamps), `record` (`violation \| ok \| exception \| unrelated \| uncertain`), `health`, `reflect` (private excerpt-free collaboration prompts & decision contrasts), `benchmark` (offline heuristic evaluation on synthetic or local JSONL), `telemetry`, and `org-report`. |
 | `retrospect verify` | Run an intent-blind, context-isolated check on a GitHub `PR_URL` (pinned `baseRefOid...headRefOid` + raw git blobs) or local `BASE..HEAD` revision range. |
 | `retrospect mcp` | Serve the project-scoped stdio MCP server (`retrospect mcp --project ID`). |
 
@@ -77,7 +81,7 @@ retrospect query --project github.com/gosuda/portal-tunnel --stats
 | `read_turns` | Read unabridged sanitized messages for 1–50 `turn_ids` in a session (chunked cleanly at 2,048 UTF-8 bytes). |
 | `get_rules` | Mount active rules (`role: "implementer" \| "verifier"`; setting `source` records a delivery receipt), search rules (`mode: "list"`, `staged: true`), or list `candidates`. |
 | `stage_rule` | Verify citations against local history and stage a candidate rule locally without touching Git. |
-| `observe_rule` | Check post-delivery recurrence (`mode: "health"`), inspect `Watch` `candidates`, or `record` an explicitly reviewed human outcome. |
+| `observe_rule` | Check post-delivery recurrence (`mode: "health"`), inspect `Watch` `candidates`, `record` an explicitly reviewed human outcome, or run private excerpt-free collaboration reflection (`mode: "reflect"`). |
 
 Install bundled skills (`agent-retrospect`, `agent-retrospect-pr`, `agent-retrospect-career`) with SHA-256 baseline protection for local edits:
 
