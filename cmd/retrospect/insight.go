@@ -41,7 +41,7 @@ Examples:
   retrospect insight review --user gosunuts --accept-all
   retrospect insight sync --user gosuda --user gosunuts --target ~/.gemini/config/rules/gosunuts-global.md
   retrospect insight check --project app
-  retrospect insight telemetry --user gosunuts --snapshot 2027-w01
+  retrospect insight telemetry --user gosunuts --project github.com/gosuda/portal-tunnel --snapshot 2027-w01
   retrospect insight org-report --org gosuda --format markdown
   retrospect insight promote --from-user gosunuts --to-user gosuda --from global:architecture#no-wrappers
   retrospect insight mechanize --ref global:architecture#no-wrappers --by "layer_dag_test.go"
@@ -357,9 +357,15 @@ func insightUpsertCmd(ctx context.Context, db store.Store, args []string, in io.
 		return errors.New("items array must contain at least one card")
 	}
 
+	policy := store.LiveJudgment
+	if *stage {
+		policy = store.StagedJudgment
+	} else if *allowExternal {
+		return errors.New("foreign evidence requires --stage and review before activation")
+	}
 	for i := range batch.Items {
 		if !*allowExternal {
-			verifiedEv, verifiedCounter, err := verifyCardCitations(db, *projectFlag, false, batch.Items[i].Evidence, batch.Items[i].Counterexamples)
+			verifiedEv, verifiedCounter, err := verifyCardCitations(db, *projectFlag, policy, batch.Items[i].Evidence, batch.Items[i].Counterexamples)
 			if err != nil {
 				return fmt.Errorf("card %d (%s): %w", i+1, batch.Items[i].ID, err)
 			}
@@ -427,8 +433,8 @@ func fromStoreCitations(refs []store.InsightEvidence) []insight.Evidence {
 	return out
 }
 
-func verifyCardCitations(db store.Store, defaultProject string, lockToProject bool, evidence, counterexamples []insight.Evidence) ([]insight.Evidence, []insight.Evidence, error) {
-	ev, ce, err := db.VerifyInsightCitations(defaultProject, lockToProject, toStoreCitations(evidence), toStoreCitations(counterexamples))
+func verifyCardCitations(db store.Store, defaultProject string, policy store.CitationPolicy, evidence, counterexamples []insight.Evidence) ([]insight.Evidence, []insight.Evidence, error) {
+	ev, ce, err := db.VerifyInsightCitations(defaultProject, policy, toStoreCitations(evidence), toStoreCitations(counterexamples))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -647,13 +653,13 @@ func insightPromoteCmd(db store.Store, args []string, out, diag io.Writer) error
 
 func insightTelemetryCmd(ctx context.Context, db store.Store, args []string, out, diag io.Writer) error {
 	f := newSubFlagSet("insight telemetry", "export privacy-safe session steering & recurrence counts to <user>/telemetry/<snapshot>.json",
-		"  retrospect insight telemetry --user gosunuts --snapshot latest\n  retrospect insight telemetry --user gosunuts --snapshot 2027-w01 --from 2027-01-01", diag)
+		"  retrospect insight telemetry --user gosunuts --project github.com/gosuda/portal-tunnel --snapshot latest\n  retrospect insight telemetry --user gosunuts --project github.com/gosuda/portal-tunnel --snapshot 2027-w01 --from 2027-01-01", diag)
 	userFlag := f.String("user", "", "member user handle")
 	dirFlag := f.String("dir", "", "insights root directory")
 	snapshotFlag := f.String("snapshot", "latest", "snapshot file slug under <user>/telemetry/")
 	var evalUsers, projects multiFlag
 	f.Var(&evalUsers, "eval-user", "user handle(s) whose active rules are checked (defaults to gosuda + --user)")
-	f.Var(&projects, "project", "restrict to named project ID(s)")
+	f.Var(&projects, "project", "exact local or canonical project ID (required, repeatable)")
 	var fromTime, untilTime time.Time
 	f.Func("from", "inclusive UTC date (YYYY-MM-DD) or RFC 3339 timestamp", func(s string) error {
 		t, err := parseTimeBound(s)
@@ -881,7 +887,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		if in.Scope == insight.ScopeProject && topic == "" {
 			topic = insight.ProjectSlug(project)
 		}
-		verifiedEv, verifiedCounter, err := verifyCardCitations(db, project, true, in.Evidence, in.Counterexamples)
+		verifiedEv, verifiedCounter, err := verifyCardCitations(db, project, store.ProjectProposal, in.Evidence, in.Counterexamples)
 		if err != nil {
 			return nil, err
 		}

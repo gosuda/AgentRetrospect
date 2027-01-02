@@ -23,6 +23,8 @@ import (
 
 const help = `retrospect: explore local conversation history and distill engineering judgment
 
+  scan [--enable-detected]            auto-discover and incrementally import local coding-agent logs
+  sync [--workspace DIR] [--offline]  refresh rules; telemetry publication requires --project ID --publish
   enable SOURCE | disable SOURCE      opt in or stop collection
   exclude PROJECT | include PROJECT   block or unblock future imports
   capabilities                        show native readers and v1 JSONL capabilities
@@ -105,6 +107,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		return db.Configure(command, args[0])
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
+	case "scan":
+		return scanCommand(ctx, db, args, out, diagnostics)
+	case "sync":
+		return syncCommand(ctx, db, args, out, diagnostics)
 	case "insight":
 		return insightCommand(ctx, db, args, in, out, diagnostics)
 	case "explore":

@@ -68,7 +68,7 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 		t.Fatalf("expected holding, got: %+v (%v)", chk, err)
 	}
 
-	// Post-rule recurrence -> recurring (verified via both CLI and MCP check_insights).
+	// Excluding the synthetic review gives a pre-rate of 1/1 vs. 1/2 after.
 	const recurPost = `{"schema_version":1,"source":"agy","project_id":"mpc-node","session_id":"s3","turn_id":"t1","event_id":"u1","timestamp":"2027-01-01T04:00:00Z","type":"user_message","content":"무의미한 래퍼 없애"}`
 	invoke(t, recurPost, "import", "--source", "agy", "--format", "jsonl")
 
@@ -94,8 +94,14 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 	t.Cleanup(func() { client.Close() })
 
 	mcpChk, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "check_insights"})
-	if err != nil || mcpChk.IsError || !strings.Contains(mcpChk.Content[0].(*mcp.TextContent).Text, `"verdict":"recurring"`) {
-		t.Fatalf("expected MCP check_insights recurring verdict: %v %+v", err, mcpChk)
+	if err != nil || mcpChk.IsError {
+		t.Fatalf("MCP check_insights: %v %+v", err, mcpChk)
+	}
+	raw := mcpChk.Content[0].(*mcp.TextContent).Text
+	if err := json.Unmarshal([]byte(raw), &chk); err != nil || len(chk.Items) != 1 ||
+		chk.Items[0].PreRequests != 1 || chk.Items[0].PreHits != 1 || chk.Items[0].PostRequests != 2 ||
+		chk.Items[0].PostHits != 1 || chk.Items[0].Verdict != "improved" {
+		t.Fatalf("expected improved human-only recurrence, got %s (%v)", raw, err)
 	}
 
 	// Mechanize into an executable check -> retired from synced prompt file.
@@ -137,7 +143,7 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 	invoke(t, cardJSON, "insight", "upsert", "--user", "alice", "--dir", vaultDir)
 	invoke(t, "", "insight", "promote", "--from-user", "alice", "--to-user", "gosuda", "--dir", vaultDir, "--from", "global:architecture#no-wrappers")
 
-	invoke(t, "", "insight", "telemetry", "--user", "alice", "--dir", vaultDir, "--snapshot", "2027-w01")
+	invoke(t, "", "insight", "telemetry", "--user", "alice", "--dir", vaultDir, "--snapshot", "2027-w01", "--project", "//net/portal-tunnel")
 	persistedAlice, err := os.ReadFile(filepath.Join(vaultDir, "alice", "telemetry", "2027-w01.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +160,7 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 	const bobStream = `{"schema_version":1,"source":"agy","project_id":"/Users/bob/0/ipc/hqq/HQQ","session_id":"sb1","turn_id":"t1","event_id":"u1","timestamp":"2027-01-02T03:00:00Z","type":"user_message","content":"validate slot index"}
 {"schema_version":1,"source":"agy","project_id":"/Users/bob/0/ipc/hqq/HQQ","session_id":"sb1","turn_id":"t1","event_id":"a1","timestamp":"2027-01-02T03:00:05Z","type":"assistant_message","content":"validated"}`
 	invoke(t, bobStream, "import", "--source", "agy", "--format", "jsonl")
-	invoke(t, "", "insight", "telemetry", "--user", "bob", "--dir", vaultDir, "--snapshot", "2027-w01")
+	invoke(t, "", "insight", "telemetry", "--user", "bob", "--dir", vaultDir, "--snapshot", "2027-w01", "--project", "//ipc/hqq/HQQ")
 
 	// Organization report aggregates alice + bob without touching alice's Pebble DB.
 	var orgRep insight.OrgReport
@@ -212,7 +218,10 @@ func TestProjectAndGlobalJudgmentsStayScoped(t *testing.T) {
 			t.Fatalf("unexpected cross-project recurrence: %+v", r)
 		}
 	}
-	invoke(t, "", "insight", "telemetry", "--snapshot", "baseline")
+	if err := run(t.Context(), []string{"insight", "telemetry"}, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("exported all projects without selection")
+	}
+	invoke(t, "", "insight", "telemetry", "--snapshot", "baseline", "--project", "app")
 	// An old snapshot still references the project rule after its classification is removed.
 	path := filepath.Join(dir, "alice", "projects", "app.md")
 	body, err := os.ReadFile(path)
@@ -249,9 +258,16 @@ func TestContextIsolatedVerifierRoleAndReproducedProofLoop(t *testing.T) {
 		t.Fatal("accepted unverified synthetic review dump without reproduction proof")
 	}
 
-	// 2. Reproduced verifier catch WITH concrete proof + disproved false positive in counterexamples succeeds.
+	// 2. A self-reported check can be proposed but cannot activate itself.
 	const reproducedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","impact":"correctness","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review","proof":"go test ./config -run TestPrivateDiscoveryPreservesExplicitInbound (#921)"}],"counterexamples":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t2","event_id":"a_fp","proof":"disproved: bound listener address owns OS port assignment"}]}]}`
-	invoke(t, reproducedReview, "insight", "upsert", "--user", "gosuda", "--dir", vaultDir)
+	if err := run(t.Context(), []string{"insight", "upsert"}, strings.NewReader(reproducedReview), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("a proof string was allowed to self-approve a verifier report")
+	}
+	invoke(t, reproducedReview, "insight", "upsert", "--stage")
+	if out := invoke(t, "", "insight", "mount", "--project", "portal-tunnel"); out != "" {
+		t.Fatalf("unapproved verifier report reached mount: %s", out)
+	}
+	invoke(t, "", "insight", "review", "--accept", "preserve-explicit-options")
 
 	// 3. Implementer mount vs. Context-isolated Verifier mount.
 	implMD := invoke(t, "", "insight", "mount", "--user", "gosuda", "--dir", vaultDir, "--project", "portal-tunnel", "--role", "implementer")
@@ -265,12 +281,12 @@ func TestContextIsolatedVerifierRoleAndReproducedProofLoop(t *testing.T) {
 		t.Fatalf("unexpected verifier mount:\n%s", verMD)
 	}
 
-	// 4. Org report tracks reproduced verifier catches and false-positive counterexamples.
+	// 4. Citations are not independently verified executions.
 	var orgRep insight.OrgReport
 	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "org-report", "--org", "gosuda", "--dir", vaultDir, "--format", "json")), &orgRep); err != nil {
 		t.Fatal(err)
 	}
-	if orgRep.Counts.ReproducedVerifierCatches != 1 || orgRep.Counts.FalsePositiveBoundaries != 1 {
-		t.Fatalf("expected reproduced=1 and false_positive_boundaries=1, got: %+v", orgRep.Counts)
+	if orgRep.Counts.ProofCitations != 1 || orgRep.Counts.FalsePositiveBoundaries != 1 {
+		t.Fatalf("expected proof citations=1 and false_positive_boundaries=1, got: %+v", orgRep.Counts)
 	}
 }
