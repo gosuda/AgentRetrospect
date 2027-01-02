@@ -21,15 +21,15 @@ Run this stage only when recurring corrections emerge or the developer asks to d
 
 ### Guardrails
 
-- **Human provenance only**: Every card cites 1–50 verified messages (`evidence` plus optional boundary `counterexamples`, total <= 50) including at least one human `user_message`. Drop turns that paste or forward synthetic bot or subagent review dumps (`FIX:`, `CodeRabbit`, `Copilot`, `Greptile`, `egm-*`, `reviews`, `council`, `prism`) unless the developer explicitly overrides the reviewer in their own words.
-- **Zero review stacking**: Prevent recurring mistakes upfront via `mount_insights` or `retrospect insight sync`, never by chaining extra reviewer subagents.
+- **Verified provenance (human or reproduced blind-spot catch)**: Every card cites 1–50 verified messages (`evidence` plus optional boundary `counterexamples`, total <= 50). Supporting `evidence` requires either >=1 non-synthetic human `user_message` or >=1 independent-context verifier catch carrying a concrete `proof` (`proof="<failing-repro-test-or-command>"`). Unverified synthetic bot or subagent review dumps (`FIX:`, `CodeRabbit`, `Copilot`, `Greptile`, `egm-*`, `reviews`, `council`, `prism`) without reproduction proof are rejected; disproved false-positive review claims belong in `counterexamples` so future verifiers do not repeat them.
+- **Context isolation over review stacking**: Prevent implementer mistakes upfront via `mount_insights` (`--role implementer`) and `retrospect insight sync`. When running an independent verifier in a `no-human-review` flow, mount falsification probes in a fresh context (`mount_insights({"role":"verifier"})`, `--role verifier`) without implementer chat history rather than chaining opinionated review passes.
 - **Stage before activation**: `propose_insight` and `retrospect insight upsert --stage` write candidates only to `<user>/.staging/`. Activating rules (`insight review --accept`), syncing host rule files (`insight sync`), or mutating Git history requires explicit developer approval.
 
 ### Closed-loop workflow
 
 1. **Check recurrence health first**: Run MCP `check_insights` or `retrospect insight check --user <handle> --project <ID>` to inspect pre-rule (`< applied_at`) vs. post-rule (`>= applied_at`) request hit rates before mining new cards.
 2. **Extract contrastive cards (`Merge > Replace > Add`)**:
-   - From the causal chain (`prior_request` -> `previous_reply` -> `request`), map the agent's plausible mistake to `rejected`, the operator's invariant (1–2 sentences) to `rule`, the applicability boundary to `trigger`, legitimate exceptions to `counterexamples`, and 1–4 distinctive `--words` probes to `watch`.
+   - From the causal chain (`prior_request` -> `previous_reply` -> `request`, or an independent verifier catch paired with its reproduction `proof`), map the agent's plausible mistake to `rejected`, the operator's invariant (1–2 sentences) to `rule`, the applicability boundary to `trigger`, an artifact-first falsification probe (orthogonal option/state combinations to test without trusting implementer intent) to `verify`, disproved false positives or legitimate exceptions to `counterexamples`, and 1–4 distinctive `--words` probes to `watch`.
    - Route scope to `taste` (`<user>/taste/<topic>.md`, stack-agnostic judgment aesthetics, capped at 12 active rules), `trait` (`<user>/traits/<domain>.md`, language/runtime/protocol invariants), or `project` (`<user>/projects/<repo-slug>.md`, single-repository constraints).
    - Merge new `evidence` or `counterexamples` into an existing card ID when the rule is unchanged so `applied_at` stays intact.
 3. **Stage, review, and sync** (with developer consent):

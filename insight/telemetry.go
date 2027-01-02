@@ -398,10 +398,12 @@ type OrgReportOptions struct {
 }
 
 type OrgVaultCounts struct {
-	OrgActiveRules        int `json:"org_active_rules"`
-	OrgMechanizedRules    int `json:"org_mechanized_rules"`
-	MemberActiveRules     int `json:"member_active_rules"`
-	MemberMechanizedRules int `json:"member_mechanized_rules"`
+	OrgActiveRules            int `json:"org_active_rules"`
+	OrgMechanizedRules        int `json:"org_mechanized_rules"`
+	MemberActiveRules         int `json:"member_active_rules"`
+	MemberMechanizedRules     int `json:"member_mechanized_rules"`
+	ReproducedVerifierCatches int `json:"reproduced_verifier_catches"`
+	FalsePositiveBoundaries   int `json:"false_positive_boundaries"`
 }
 
 type OrgReport struct {
@@ -456,6 +458,14 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 			} else {
 				counts.MemberMechanizedRules++
 			}
+		}
+		if c.State == StateActive || c.State == StateMechanized {
+			for _, ev := range c.Evidence {
+				if ev.Proof != "" {
+					counts.ReproducedVerifierCatches++
+				}
+			}
+			counts.FalsePositiveBoundaries += len(c.Counterexamples)
 		}
 	}
 
@@ -600,9 +610,10 @@ func (v Vault) OrgReport(opts OrgReportOptions) (OrgReport, error) {
 func (r OrgReport) Markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s Engineering Feedback Loop Report\n\n", r.Org)
-	fmt.Fprintf(&b, "- **Vault users**: %d (%s active: %d, mechanized: %d; member active: %d, mechanized: %d)\n",
+	fmt.Fprintf(&b, "- **Vault users**: %d (%s active: %d, mechanized: %d; member active: %d, mechanized: %d; reproduced verifier catches: %d, false-positive counterexamples: %d)\n",
 		len(r.VaultUsers), r.Org, r.Counts.OrgActiveRules, r.Counts.OrgMechanizedRules,
-		r.Counts.MemberActiveRules, r.Counts.MemberMechanizedRules)
+		r.Counts.MemberActiveRules, r.Counts.MemberMechanizedRules,
+		r.Counts.ReproducedVerifierCatches, r.Counts.FalsePositiveBoundaries)
 	fmt.Fprintf(&b, "- **Telemetry contributors**: %d (%s)\n", len(r.TelemetryMembers), strings.Join(r.TelemetryMembers, ", "))
 	fmt.Fprintf(&b, "- **Steering KPI**: %d sessions, %d requests (**%.2f requests/session**, 1-2 turn completion: **%.1f%%**, 6+ turn high-friction: **%.1f%%**)\n",
 		r.Totals.Sessions, r.Totals.Requests, r.Totals.RequestsPerSession,

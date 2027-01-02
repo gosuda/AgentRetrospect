@@ -27,9 +27,16 @@ const (
 	StateActive     = "active"
 	StateMechanized = "mechanized"
 
+	RoleImplementer = "implementer"
+	RoleVerifier    = "verifier"
+
 	MaxCardsPerTopic    = 20
 	MaxActiveTasteCards = 12
 )
+
+func ValidRole(role string) bool {
+	return role == "" || role == RoleImplementer || role == RoleVerifier
+}
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
@@ -224,16 +231,28 @@ func scopeOrder(scope string) int {
 }
 
 // Evidence points back to a 1st-stage Pebble message without copying raw transcript text.
+// Proof optionally records the failing reproduction check or test that validated an independent
+// verifier finding in a no-human-review workflow.
 type Evidence struct {
 	Project string `json:"project_id,omitempty"`
 	Source  string `json:"source"`
 	Session string `json:"session_id"`
 	Turn    string `json:"turn_id"`
 	ID      string `json:"event_id"`
+	Proof   string `json:"proof,omitempty"`
+}
+
+func (e Evidence) sameCitation(other Evidence) bool {
+	return e.Project == other.Project &&
+		e.Source == other.Source &&
+		e.Session == other.Session &&
+		e.Turn == other.Turn &&
+		e.ID == other.ID
 }
 
 // Card is one distilled operator judgment tracked across its closed-loop lifecycle:
 // candidate -> active (injected into prompts) -> mechanized (enforced by lint/test, retired from prompts).
+// Verify holds an optional context-isolated falsification probe for independent reviewers/verifiers.
 type Card struct {
 	User            string     `json:"user,omitempty"`
 	Scope           string     `json:"scope"`
@@ -243,6 +262,7 @@ type Card struct {
 	Rule            string     `json:"rule"`
 	Rejected        string     `json:"rejected"`
 	Trigger         string     `json:"trigger"`
+	Verify          string     `json:"verify,omitempty"`
 	State           string     `json:"state,omitempty"`
 	AppliedAt       string     `json:"applied_at,omitempty"`
 	Watch           []string   `json:"watch,omitempty"`
@@ -316,6 +336,13 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	if c.Trigger, err = cleanLine(c.Trigger, 2048, "trigger"); err != nil {
 		return Card{}, err
 	}
+	if strings.TrimSpace(c.Verify) != "" {
+		if c.Verify, err = cleanLine(c.Verify, 2048, "verify"); err != nil {
+			return Card{}, err
+		}
+	} else {
+		c.Verify = ""
+	}
 
 	state := targetState
 	if state == "" {
@@ -374,10 +401,21 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	dedup := make([]Evidence, 0, len(c.Evidence))
 	for _, ev := range c.Evidence {
 		ev.Project = CanonicalProject(ev.Project)
+		if strings.TrimSpace(ev.Proof) != "" {
+			if ev.Proof, err = cleanLine(ev.Proof, 512, "proof"); err != nil {
+				return Card{}, err
+			}
+		} else {
+			ev.Proof = ""
+		}
 		if !action.ValidID(ev.Project) || !action.ValidSource(ev.Source) || !action.ValidID(ev.Session) || !action.ValidID(ev.Turn) || !action.ValidID(ev.ID) {
 			return Card{}, errors.New("evidence requires valid project_id, source, session_id, turn_id and event_id")
 		}
-		if !slices.Contains(dedup, ev) {
+		if idx := slices.IndexFunc(dedup, func(prev Evidence) bool { return prev.sameCitation(ev) }); idx >= 0 {
+			if dedup[idx].Proof == "" && ev.Proof != "" {
+				dedup[idx].Proof = ev.Proof
+			}
+		} else {
 			dedup = append(dedup, ev)
 		}
 	}
@@ -387,13 +425,24 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 		dedupCounter := make([]Evidence, 0, len(c.Counterexamples))
 		for _, ce := range c.Counterexamples {
 			ce.Project = CanonicalProject(ce.Project)
+			if strings.TrimSpace(ce.Proof) != "" {
+				if ce.Proof, err = cleanLine(ce.Proof, 512, "proof"); err != nil {
+					return Card{}, err
+				}
+			} else {
+				ce.Proof = ""
+			}
 			if !action.ValidID(ce.Project) || !action.ValidSource(ce.Source) || !action.ValidID(ce.Session) || !action.ValidID(ce.Turn) || !action.ValidID(ce.ID) {
 				return Card{}, errors.New("counterexamples require valid project_id, source, session_id, turn_id and event_id")
 			}
-			if slices.Contains(c.Evidence, ce) {
+			if slices.ContainsFunc(c.Evidence, func(ev Evidence) bool { return ev.sameCitation(ce) }) {
 				return Card{}, errors.New("evidence and counterexamples must not cite the same message")
 			}
-			if !slices.Contains(dedupCounter, ce) {
+			if idx := slices.IndexFunc(dedupCounter, func(prev Evidence) bool { return prev.sameCitation(ce) }); idx >= 0 {
+				if dedupCounter[idx].Proof == "" && ce.Proof != "" {
+					dedupCounter[idx].Proof = ce.Proof
+				}
+			} else {
 				dedupCounter = append(dedupCounter, ce)
 			}
 		}

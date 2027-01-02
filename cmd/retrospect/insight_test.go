@@ -178,3 +178,49 @@ func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected markdown report:\n%s", md)
 	}
 }
+
+func TestContextIsolatedVerifierRoleAndReproducedProofLoop(t *testing.T) {
+	home := t.TempDir()
+	vaultDir := filepath.Join(t.TempDir(), "verifier-insights")
+	t.Setenv("RETROSPECT_HOME", home)
+
+	invoke(t, "", "enable", "codex")
+	invoke(t, "", "insight", "init", "--user", "gosuda", "--dir", vaultDir)
+
+	// Simulate a no-human-review session (#921): assistant/reviewer turn caught an option-override bug,
+	// plus another turn that was a disproved false positive.
+	const stream = `{"schema_version":1,"source":"codex","project_id":"github.com/gosuda/portal-tunnel","session_id":"pr921","turn_id":"t1","event_id":"a_review","timestamp":"2027-01-02T01:00:00Z","type":"assistant_message","content":"FIX: PrivateDiscovery isolation overwrites explicit user Inbound=false with default true."}
+{"schema_version":1,"source":"codex","project_id":"github.com/gosuda/portal-tunnel","session_id":"pr921","turn_id":"t2","event_id":"a_fp","timestamp":"2027-01-02T01:05:00Z","type":"assistant_message","content":"FIX: suspect race in listener address getter"}`
+	invoke(t, stream, "import", "--source", "codex", "--format", "jsonl")
+
+	// 1. Unverified review dump WITHOUT reproduction proof MUST still be rejected.
+	const unverifiedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review"}]}]}`
+	if err := run(context.Background(), []string{"insight", "upsert", "--user", "gosuda", "--dir", vaultDir}, strings.NewReader(unverifiedReview), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
+		t.Fatal("accepted unverified synthetic review dump without reproduction proof")
+	}
+
+	// 2. Reproduced verifier catch WITH concrete proof + disproved false positive in counterexamples succeeds.
+	const reproducedReview = `{"items":[{"scope":"project","topic":"portal-tunnel","id":"preserve-explicit-options","title":"Preserve explicit user options across mode defaults","rule":"Never overwrite an explicit user option when applying mode defaults.","rejected":"Mode isolation resetting explicit Inbound=false.","trigger":"Merging mode defaults with explicit user flags.","verify":"Test explicit false + isolation mode enabled together and trace final option precedence.","evidence":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t1","event_id":"a_review","proof":"go test ./config -run TestPrivateDiscoveryPreservesExplicitInbound (#921)"}],"counterexamples":[{"project_id":"github.com/gosuda/portal-tunnel","source":"codex","session_id":"pr921","turn_id":"t2","event_id":"a_fp","proof":"disproved: bound listener address owns OS port assignment"}]}]}`
+	invoke(t, reproducedReview, "insight", "upsert", "--user", "gosuda", "--dir", vaultDir)
+
+	// 3. Implementer mount vs. Context-isolated Verifier mount.
+	implMD := invoke(t, "", "insight", "mount", "--user", "gosuda", "--dir", vaultDir, "--project", "portal-tunnel", "--role", "implementer")
+	if !strings.Contains(implMD, "# Active Engineering Judgment") || strings.Contains(implMD, "- **Falsify**:") {
+		t.Fatalf("unexpected implementer mount:\n%s", implMD)
+	}
+	verMD := invoke(t, "", "insight", "mount", "--user", "gosuda", "--dir", vaultDir, "--project", "portal-tunnel", "--role", "verifier")
+	if !strings.Contains(verMD, "# Context-Isolated Verification Probes") ||
+		!strings.Contains(verMD, "Test explicit false + isolation mode enabled together") ||
+		!strings.Contains(verMD, "1 recorded boundary counterexample(s)") {
+		t.Fatalf("unexpected verifier mount:\n%s", verMD)
+	}
+
+	// 4. Org report tracks reproduced verifier catches and false-positive counterexamples.
+	var orgRep insight.OrgReport
+	if err := json.Unmarshal([]byte(invoke(t, "", "insight", "org-report", "--org", "gosuda", "--dir", vaultDir, "--format", "json")), &orgRep); err != nil {
+		t.Fatal(err)
+	}
+	if orgRep.Counts.ReproducedVerifierCatches != 1 || orgRep.Counts.FalsePositiveBoundaries != 1 {
+		t.Fatalf("expected reproduced=1 and false_positive_boundaries=1, got: %+v", orgRep.Counts)
+	}
+}

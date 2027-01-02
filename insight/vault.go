@@ -283,15 +283,20 @@ func unionStrings(base, extra []string) []string {
 
 func unionEvidence(base, extra []Evidence) []Evidence {
 	out := make([]Evidence, 0, len(base)+len(extra))
-	for _, ev := range base {
-		if !slices.Contains(out, ev) {
-			out = append(out, ev)
+	add := func(ev Evidence) {
+		if idx := slices.IndexFunc(out, func(p Evidence) bool { return p.sameCitation(ev) }); idx >= 0 {
+			if out[idx].Proof == "" && ev.Proof != "" {
+				out[idx].Proof = ev.Proof
+			}
+			return
 		}
+		out = append(out, ev)
+	}
+	for _, ev := range base {
+		add(ev)
 	}
 	for _, ev := range extra {
-		if !slices.Contains(out, ev) {
-			out = append(out, ev)
-		}
+		add(ev)
 	}
 	return out
 }
@@ -305,6 +310,9 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		return append(cards, incoming), "added", nil
 	}
 	cur := cards[idx]
+	if incoming.Verify == "" && cur.Verify != "" {
+		incoming.Verify = cur.Verify
+	}
 	mergedEv := unionEvidence(cur.Evidence, incoming.Evidence)
 	mergedCounter := unionEvidence(cur.Counterexamples, incoming.Counterexamples)
 	if len(mergedCounter) == 0 {
@@ -314,7 +322,7 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		return nil, "", errors.New("merged evidence and counterexamples exceed 50 references")
 	}
 	for _, ce := range mergedCounter {
-		if slices.Contains(mergedEv, ce) {
+		if slices.ContainsFunc(mergedEv, func(ev Evidence) bool { return ev.sameCitation(ce) }) {
 			return nil, "", errors.New("evidence and counterexamples must not cite the same message")
 		}
 	}
@@ -327,6 +335,7 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		cur.Rule == incoming.Rule &&
 		cur.Rejected == incoming.Rejected &&
 		cur.Trigger == incoming.Trigger &&
+		cur.Verify == incoming.Verify &&
 		cur.State == incoming.State &&
 		cur.EnforcedBy == incoming.EnforcedBy
 	evSame := slices.Equal(cur.Evidence, mergedEv)
@@ -651,7 +660,7 @@ func matchTopic(scope, topic string, wanted []string) bool {
 }
 
 func cardContains(c Card, needle string) bool {
-	for _, s := range []string{c.Topic, c.ID, c.Title, c.Rule, c.Rejected, c.Trigger, c.EnforcedBy} {
+	for _, s := range []string{c.Topic, c.ID, c.Title, c.Rule, c.Rejected, c.Trigger, c.Verify, c.EnforcedBy} {
 		if strings.Contains(strings.ToLower(s), needle) {
 			return true
 		}
@@ -695,11 +704,13 @@ type MountOptions struct {
 	Scopes   []string
 	Traits   []string
 	Project  string
+	Role     string
 	MaxCards int
 }
 
 type MountBundle struct {
 	Users           []string `json:"users"`
+	Role            string   `json:"role,omitempty"`
 	ProjectTopic    string   `json:"project_topic,omitempty"`
 	ActiveMatched   int      `json:"active_matched"`
 	MechanizedCount int      `json:"mechanized_excluded"`
@@ -712,6 +723,10 @@ type MountBundle struct {
 func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	if len(opts.Users) == 0 {
 		return MountBundle{}, errors.New("supply at least one --user")
+	}
+	role := strings.TrimSpace(opts.Role)
+	if !ValidRole(role) {
+		return MountBundle{}, errors.New("role must be implementer or verifier")
 	}
 	if opts.MaxCards < 0 || opts.MaxCards > 200 {
 		return MountBundle{}, errors.New("max-cards must be 0-200")
@@ -782,6 +797,7 @@ func (v Vault) Mount(opts MountOptions) (MountBundle, error) {
 	}
 	return MountBundle{
 		Users:           users,
+		Role:            role,
 		ProjectTopic:    projSlug,
 		ActiveMatched:   total,
 		MechanizedCount: mechanized,
@@ -1314,6 +1330,7 @@ type SyncOptions struct {
 	Targets []string
 	Traits  []string
 	Project string
+	Role    string
 	Force   bool
 	DryRun  bool
 }
@@ -1342,6 +1359,7 @@ func (v Vault) Sync(opts SyncOptions) (SyncResult, error) {
 		Scopes:  opts.Scopes,
 		Traits:  opts.Traits,
 		Project: opts.Project,
+		Role:    opts.Role,
 	})
 	if err != nil {
 		return SyncResult{}, err

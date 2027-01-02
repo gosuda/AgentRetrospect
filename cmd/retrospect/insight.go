@@ -274,6 +274,7 @@ func insightMountCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f.Var(&scopes, "scope", "optional scopes: taste, trait, project")
 	f.Var(&traits, "trait", "trait topic slug(s) (omit for all traits)")
 	project := f.String("project", "", "optional project ID or slug")
+	role := f.String("role", "", "prompt role: implementer (default) or verifier (context-isolated falsification probes)")
 	maxCards := f.Int("max-cards", 0, "optional card limit (1-200)")
 	format := f.String("format", "markdown", "markdown or json")
 	if err := f.Parse(args); err != nil {
@@ -298,6 +299,7 @@ func insightMountCmd(db store.Store, args []string, out, diag io.Writer) error {
 		Scopes:   splitCSV(scopes),
 		Traits:   splitCSV(traits),
 		Project:  *project,
+		Role:     *role,
 		MaxCards: *maxCards,
 	})
 	if err != nil {
@@ -401,6 +403,7 @@ func toStoreCitations(refs []insight.Evidence) []store.InsightEvidence {
 			Session: r.Session,
 			Turn:    r.Turn,
 			ID:      r.ID,
+			Proof:   r.Proof,
 		}
 	}
 	return out
@@ -418,6 +421,7 @@ func fromStoreCitations(refs []store.InsightEvidence) []insight.Evidence {
 			Session: r.Session,
 			Turn:    r.Turn,
 			ID:      r.ID,
+			Proof:   r.Proof,
 		}
 	}
 	return out
@@ -476,6 +480,7 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 	f.Var(&targets, "target", "destination Markdown rule file path(s)")
 	f.Var(&traits, "trait", "optional trait slug(s)")
 	project := f.String("project", "", "optional project slug")
+	role := f.String("role", "", "target role: implementer (default) or verifier")
 	force := f.Bool("force", false, "overwrite unmanaged manual edits in target file")
 	dryRun := f.Bool("dry-run", false, "preview sync changes without writing files")
 	if err := f.Parse(args); err != nil {
@@ -518,6 +523,7 @@ func insightSyncCmd(db store.Store, args []string, out, diag io.Writer) error {
 		Targets: tList,
 		Traits:  splitCSV(traits),
 		Project: *project,
+		Role:    *role,
 		Force:   *force,
 		DryRun:  *dryRun,
 	})
@@ -774,6 +780,7 @@ type mcpMountQuery struct {
 	Users          []string `json:"users,omitempty" jsonschema:"User handles to mount (defaults to configured user)"`
 	Traits         []string `json:"traits,omitempty" jsonschema:"Trait topic slugs to include (omit for all traits)"`
 	IncludeProject *bool    `json:"include_project,omitempty" jsonschema:"Include insights for the current MCP project (default true)"`
+	Role           string   `json:"role,omitempty" jsonschema:"implementer (default) or verifier (context-isolated falsification probes)"`
 	MaxCards       int      `json:"max_cards,omitempty" jsonschema:"Optional card cap (1-200)"`
 	Format         string   `json:"format,omitempty" jsonschema:"markdown (default) or json"`
 }
@@ -795,8 +802,9 @@ type mcpProposeInsightInput struct {
 	Rule            string             `json:"rule" jsonschema:"Positive invariant or principle (1-2 sentences)"`
 	Rejected        string             `json:"rejected" jsonschema:"Plausible anti-pattern rejected by the operator"`
 	Trigger         string             `json:"trigger" jsonschema:"Condition when this rule applies"`
+	Verify          string             `json:"verify,omitempty" jsonschema:"Optional context-isolated falsification probe for independent reviewers/verifiers"`
 	Watch           []string           `json:"watch,omitempty" jsonschema:"1-8 word-prefix probes for post-rule recurrence tracking"`
-	Evidence        []insight.Evidence `json:"evidence" jsonschema:"1-50 message references in this project including >=1 human user request"`
+	Evidence        []insight.Evidence `json:"evidence" jsonschema:"1-50 message references in this project (>=1 human user request, or >=1 citation with concrete reproduction proof)"`
 	Counterexamples []insight.Evidence `json:"counterexamples,omitempty" jsonschema:"Optional opposing or boundary message references in this project (total citations <= 50)"`
 }
 
@@ -830,6 +838,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 			Users:    users,
 			Traits:   q.Traits,
 			Project:  proj,
+			Role:     q.Role,
 			MaxCards: q.MaxCards,
 		})
 		if err != nil {
@@ -890,6 +899,7 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 			Rule:            in.Rule,
 			Rejected:        in.Rejected,
 			Trigger:         in.Trigger,
+			Verify:          in.Verify,
 			Watch:           in.Watch,
 			Evidence:        verifiedEv,
 			Counterexamples: verifiedCounter,
