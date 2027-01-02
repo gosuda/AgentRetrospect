@@ -6,6 +6,8 @@ package insight
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -78,6 +80,121 @@ func ProjectSlug(projectID string) string {
 		return "project"
 	}
 	return out
+}
+
+var monorepoDomains = []string{
+	"web", "net", "ipc", "storage", "crypto",
+	"ai", "devtools", "corp", "third_party", "experimental",
+}
+
+// IsMonorepoDomain reports whether seg names a top-level gosuda/0 domain directory.
+func IsMonorepoDomain(seg string) bool {
+	return slices.Contains(monorepoDomains, seg)
+}
+
+// MonorepoPrefix normalizes a relative path under gosuda/0 to its canonical //<domain>/<project> prefix.
+func MonorepoPrefix(rel string) string {
+	norm := strings.Trim(strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/"), "/")
+	if norm == "" {
+		return ""
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return ""
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) < 2 || !IsMonorepoDomain(parts[0]) {
+		return ""
+	}
+	depth := 2
+	if (parts[0] == "experimental" || (parts[0] == "ipc" && parts[1] == "hqq")) && len(parts) >= 3 {
+		depth = 3
+	}
+	prefix := "//" + strings.Join(parts[:depth], "/")
+	if !action.ValidID(prefix) {
+		return ""
+	}
+	return prefix
+}
+
+// IsLocalPath reports whether raw looks like an OS filesystem path rather than a portable repo/project ID.
+func IsLocalPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && (s[2] == '/' || s[2] == '\\') {
+		return true
+	}
+	if strings.HasPrefix(s, `\\`) {
+		return true
+	}
+	if strings.HasPrefix(s, "//") {
+		rest := strings.TrimPrefix(s, "//")
+		first, _, _ := strings.Cut(rest, "/")
+		return !IsMonorepoDomain(first)
+	}
+	return strings.HasPrefix(s, "/") || strings.Contains(s, `\`)
+}
+
+// IsScratchProject reports whether raw points to an OS temporary directory or an unbound
+// per-conversation UUID placeholder (such as agy:<uuid>) rather than a real project.
+func IsScratchProject(raw string) bool {
+	norm := strings.ToLower(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "/"))
+	if norm == "tmp" || norm == "temp" || norm == "/tmp" || norm == "/private/tmp" || norm == "/var/tmp" ||
+		strings.HasPrefix(norm, "/tmp/") || strings.HasPrefix(norm, "/private/tmp/") ||
+		strings.HasPrefix(norm, "/var/tmp/") || strings.HasPrefix(norm, "/var/folders/") ||
+		strings.Contains(norm, "/appdata/local/temp") ||
+		strings.HasPrefix(norm, "agy:") {
+		return true
+	}
+	return false
+}
+
+// CanonicalProject normalizes a Git remote URL, monorepo path, or workstation path into a
+// privacy-safe, portable project identifier (never retaining local drive letters or user home paths).
+func CanonicalProject(raw string) string {
+	s := action.Redact(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "//") {
+		if mp := MonorepoPrefix(strings.TrimPrefix(s, "//")); mp != "" {
+			return mp
+		}
+	}
+	if strings.Contains(s, "://") || (strings.Contains(s, "@") && strings.Contains(s, ":") && !IsLocalPath(s)) {
+		uStr := s
+		if !strings.Contains(uStr, "://") {
+			if host, repo, ok := strings.Cut(uStr, ":"); ok {
+				uStr = "ssh://" + host + "/" + repo
+			}
+		}
+		if u, err := url.Parse(uStr); err == nil && u.Hostname() != "" && u.Path != "" {
+			repo := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+			if repo != "" {
+				id := strings.ToLower(u.Hostname()) + "/" + repo
+				if action.ValidID(id) {
+					return id
+				}
+			}
+		}
+	}
+	if IsLocalPath(s) {
+		norm := strings.Trim(strings.ReplaceAll(s, `\`, "/"), "/")
+		parts := strings.Split(norm, "/")
+		for i := 0; i+2 < len(parts); i++ {
+			base := strings.ToLower(parts[i])
+			if (base == "gosuda-0" || base == "0") && IsMonorepoDomain(parts[i+1]) {
+				if mp := MonorepoPrefix(strings.Join(parts[i+1:], "/")); mp != "" {
+					return mp
+				}
+			}
+		}
+		return ProjectSlug(s)
+	}
+	norm := strings.TrimSuffix(strings.Trim(strings.ReplaceAll(s, `\`, "/"), "/"), ".git")
+	if !action.ValidID(norm) {
+		return ProjectSlug(s)
+	}
+	return norm
 }
 
 func scopeDir(scope string) (string, error) {
@@ -256,6 +373,7 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	}
 	dedup := make([]Evidence, 0, len(c.Evidence))
 	for _, ev := range c.Evidence {
+		ev.Project = CanonicalProject(ev.Project)
 		if !action.ValidID(ev.Project) || !action.ValidSource(ev.Source) || !action.ValidID(ev.Session) || !action.ValidID(ev.Turn) || !action.ValidID(ev.ID) {
 			return Card{}, errors.New("evidence requires valid project_id, source, session_id, turn_id and event_id")
 		}
@@ -268,6 +386,7 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 	if len(c.Counterexamples) > 0 {
 		dedupCounter := make([]Evidence, 0, len(c.Counterexamples))
 		for _, ce := range c.Counterexamples {
+			ce.Project = CanonicalProject(ce.Project)
 			if !action.ValidID(ce.Project) || !action.ValidSource(ce.Source) || !action.ValidID(ce.Session) || !action.ValidID(ce.Turn) || !action.ValidID(ce.ID) {
 				return Card{}, errors.New("counterexamples require valid project_id, source, session_id, turn_id and event_id")
 			}

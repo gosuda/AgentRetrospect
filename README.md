@@ -192,7 +192,8 @@ Each card captures a **contrastive operator decision** rather than generic advic
   1. **Stage & review**: Stage candidates via MCP `propose_insight` or `retrospect insight upsert --project app --stage < batch.json`, then inspect and activate with `retrospect insight review --user gosunuts --accept <id>`.
   2. **Sync to host rules**: `retrospect insight sync --target ~/.gemini/config/rules/gosunuts-taste.md` compiles only `active` cards with a SHA-256 tamper guard (refusing to overwrite manual edits without `--force`).
   3. **Measure recurrence**: `retrospect insight check --project app` (or MCP `check_insights`) compares pre-rule (`< Applied-At`) vs. post-rule (`>= Applied-At`) user correction hit rates across `Watch` word-prefix queries, returning `insufficient_data`, `holding`, `improved`, or `recurring` (excluding cited `Evidence` and `Counterexamples` from false post-rule hits).
-  4. **Promote & mechanize**: Promote cross-project rules (`retrospect insight candidates`, `retrospect insight promote --from project:app#id --to trait:go-architecture`). Once a rule is enforced by a test, compiler check, or linter—or whenever a prose rule reports `recurring`—codify it and run `retrospect insight mechanize --ref taste:architecture#no-wrappers --by "layer_dag_test.go"`. Mechanized cards stay searchable in Git history while `mount` and `sync` drop them automatically so prompt overhead **shrinks** over time.
+  4. **Promote & mechanize**: Promote cross-project or cross-member rules (`retrospect insight candidates --org gosuda`, `retrospect insight promote --from project:app#id --to trait:go-architecture`, or `retrospect insight promote --from-user alice --to-user gosuda --from trait:go#id`). Once a rule is enforced by a test, compiler check, or linter—or whenever a prose rule reports `recurring`—codify it and run `retrospect insight mechanize --ref taste:architecture#no-wrappers --by "layer_dag_test.go"`. Mechanized cards stay searchable in Git history while `mount` and `sync` drop them automatically so prompt overhead **shrinks** over time.
+  5. **Organization steering telemetry & report**: Export privacy-safe session steering counts (`requests_per_session`, turn-length distribution, and active-rule recurrence numerators/denominators with zero raw transcript text or local paths) via `retrospect insight telemetry --user <handle> --snapshot 2027-w01`, and aggregate every member's snapshot + vault cards into one improvement backlog with `retrospect insight org-report --org gosuda --format markdown`.
 
 See [Delegating engineering judgment to coding agents](docs/engineering-judgment.md) for guidance on separating exploration from delegation mistakes and deciding where each invariant belongs.
 
@@ -255,6 +256,7 @@ retrospect disable codex
 ### Project identity and incremental collection
 
 ```sh
+retrospect project resolve .
 retrospect project register app .
 retrospect project alias app ../app-worktree
 retrospect project list

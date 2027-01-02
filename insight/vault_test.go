@@ -90,11 +90,16 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	}
 
 	// Promote project -> taste.
-	cands, err := v.PromotionCandidates("gosunuts")
+	cands, err := v.PromotionCandidates(insight.CandidateOptions{Users: []string{"gosunuts"}})
 	if err != nil || len(cands) != 1 {
 		t.Fatal(cands, err)
 	}
-	if _, err := v.Promote("gosunuts", "project:portal-tunnel#no-pass-through-wrappers", "taste:minimalism", false, t2); err != nil {
+	if _, err := v.Promote(insight.PromoteOptions{
+		FromUser: "gosunuts",
+		FromRef:  "project:portal-tunnel#no-pass-through-wrappers",
+		ToDest:   "taste:minimalism",
+		Now:      t2,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -130,5 +135,117 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	syncAfter, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeTaste}, Targets: []string{ruleTarget}})
 	if err != nil || syncAfter.ActiveRules != 0 || syncAfter.MechanizedExcluded != 1 || syncAfter.Targets[0].Action != "removed" {
 		t.Fatal(syncAfter, err)
+	}
+}
+
+func TestCanonicalProjectPrivacyAndCrossUserOrgLoop(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`C:\Users\alice\workspace\portal-tunnel`, "portal-tunnel"},
+		{`/Users/bob/gosuda-0/net/portal-tunnel/cmd/relay`, "//net/portal-tunnel"},
+		{`C:\workspace\0\ipc\hqq\HQQ\internal`, "//ipc/hqq/HQQ"},
+		{`https://github.com/gosuda/x402-facilitator.git`, "github.com/gosuda/x402-facilitator"},
+		{`git@github.com:gosuda/keyless_tls.git`, "github.com/gosuda/keyless_tls"},
+		{`//devtools/agent-retrospect/insight`, "//devtools/agent-retrospect"},
+	}
+	for _, tc := range cases {
+		if got := insight.CanonicalProject(tc.raw); got != tc.want {
+			t.Fatalf("CanonicalProject(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, scratch := range []string{`C:\Users\kch\AppData\Local\Temp`, `/tmp/work`, `/private/tmp/run`, `tmp`, `agy:79439297-f394-41a6-8595-a9b6df9d9936`} {
+		if !insight.IsScratchProject(scratch) {
+			t.Fatalf("expected IsScratchProject(%q) = true", scratch)
+		}
+	}
+
+	root := filepath.Join(t.TempDir(), "corp-insights")
+	v, err := insight.Open(root, filepath.Join(t.TempDir(), "pebble"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+
+	// Two members independently record the same invariant with local OS paths in Evidence.
+	aliceCard := insight.Card{
+		Scope:    insight.ScopeTrait,
+		Topic:    "go",
+		ID:       "no-local-gomod-replace",
+		Title:    "Keep committed go.mod free of local replace directives",
+		Rule:     "Resolve sibling modules via root go.work and never commit ../ local replace lines in go.mod.",
+		Rejected: "Committing replace x => ../y in a mirrored module go.mod.",
+		Trigger:  "Editing go.mod across gosuda Go modules.",
+		Watch:    []string{"replace* 빼*", "go.work* 써*"},
+		Evidence: []insight.Evidence{
+			{Project: `C:\Users\alice\gosuda-0\net\portal-tunnel`, Source: "codex", Session: "sa1", Turn: "t1", ID: "u1"},
+		},
+	}
+	bobCard := aliceCard
+	bobCard.Evidence = []insight.Evidence{
+		{Project: `/Users/bob/0/ipc/hqq/HQQ`, Source: "agy", Session: "sb1", Turn: "t2", ID: "u2"},
+	}
+
+	if _, err := v.Upsert("alice", []insight.Card{aliceCard}, insight.UpsertOptions{Now: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Upsert("bob", []insight.Card{bobCard}, insight.UpsertOptions{Now: t0.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify workstation usernames were stripped from persisted markdown files.
+	rawAlice, err := os.ReadFile(filepath.Join(root, "alice", "traits", "go.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawAlice), `C:\Users\alice`) || !strings.Contains(string(rawAlice), `//net/portal-tunnel`) {
+		t.Fatalf("workstation path leaked into vault file:\n%s", string(rawAlice))
+	}
+
+	// Org promotion candidates must surface the cross-member rule for gosuda.
+	cands, err := v.PromotionCandidates(insight.CandidateOptions{Org: "gosuda"})
+	if err != nil || len(cands) != 1 || cands[0].SuggestedUser != "gosuda" || len(cands[0].DistinctUsers) != 2 {
+		t.Fatalf("expected cross-member promotion candidate for gosuda, got: %+v (%v)", cands, err)
+	}
+
+	// Promote alice -> gosuda, then merge bob -> gosuda; original t0 AppliedAt must hold.
+	if _, err := v.Promote(insight.PromoteOptions{
+		FromUser: "alice",
+		ToUser:   "gosuda",
+		FromRef:  "trait:go#no-local-gomod-replace",
+		Now:      t0.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Promote(insight.PromoteOptions{
+		FromUser: "bob",
+		ToUser:   "gosuda",
+		FromRef:  "trait:go#no-local-gomod-replace",
+		Now:      t0.Add(3 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	orgCards, err := v.List(insight.ListFilter{Users: []string{"gosuda"}})
+	if err != nil || len(orgCards) != 1 || len(orgCards[0].Evidence) != 2 || orgCards[0].AppliedAt != t0.Format(time.RFC3339) {
+		t.Fatalf("unexpected promoted gosuda card: %+v (%v)", orgCards, err)
+	}
+
+	// Even if a member still has a local active copy before cleanup, Mount(gosuda, member) must deduplicate,
+	// and once gosuda mechanizes the rule, member copies must not re-inject it into prompts.
+	if _, err := v.Upsert("alice", []insight.Card{aliceCard}, insight.UpsertOptions{Now: t0}); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := v.Mount(insight.MountOptions{Users: []string{"gosuda", "alice"}})
+	if err != nil || len(bundle.Cards) != 1 {
+		t.Fatalf("expected deduplicated mount across gosuda+alice, got %d cards (%v)", len(bundle.Cards), err)
+	}
+	if _, err := v.Mechanize("gosuda", "trait:go#no-local-gomod-replace", "capy check-replaces", false); err != nil {
+		t.Fatal(err)
+	}
+	bundleAfterMech, err := v.Mount(insight.MountOptions{Users: []string{"gosuda", "alice"}})
+	if err != nil || len(bundleAfterMech.Cards) != 0 || bundleAfterMech.MechanizedCount != 1 {
+		t.Fatalf("org-mechanized rule leaked back via member duplicate: %+v (%v)", bundleAfterMech, err)
 	}
 }

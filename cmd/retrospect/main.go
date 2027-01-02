@@ -28,6 +28,7 @@ const help = `retrospect: explore local conversation history and distill enginee
   capabilities                        show native readers and v1 JSONL capabilities
   skill install --dir DIR [--skill agent-retrospect|agent-retrospect-career|agent-retrospect-pr|all]
   project register|alias ID PATH      confirm a workspace mapping
+  project resolve [PATH]              resolve canonical project ID and slug for a workspace
   project list                        list workspace mappings
   status                              show settings and session IDs as JSON
   explore --project ID [--text TEXT ...] [--words] [--role user|assistant] [--model ID] [--source NAME]
@@ -39,8 +40,8 @@ const help = `retrospect: explore local conversation history and distill enginee
                       [--compare-from DATE --compare-until DATE]
   mcp --project ID [--user HANDLE] [--insights-dir PATH]
                                       serve project evidence and insight tools on stdio
-  insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize ...
-                                      manage user-scoped distilled insights (<user>/{taste,traits,projects})
+  insight init|list|mount|upsert|review|sync|check|candidates|promote|mechanize|telemetry|org-report ...
+                                      manage user-scoped distilled insights (<user>/{taste,traits,projects,telemetry})
   import --source NAME [--project ID] [--format jsonl] [--diagnostics json] [FILE ...]
   watch  --source NAME [--project ID] [--interval 5s] FILE_OR_GLOB ...
   collect                             same flags as import; quiet, fail-open
@@ -105,7 +106,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	case "project":
 		return projectIdentity(ctx, db, args, in, out)
 	case "insight":
-		return insightCommand(db, args, in, out, diagnostics)
+		return insightCommand(ctx, db, args, in, out, diagnostics)
 	case "explore":
 		return exploreCommand(db, args, out, diagnostics)
 	case "status":

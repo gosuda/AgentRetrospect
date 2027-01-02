@@ -105,3 +105,76 @@ func TestInsightClosedLoopCLIAndMCP(t *testing.T) {
 		t.Fatal("expected synced prompt file removal once sole rule was mechanized")
 	}
 }
+
+func TestOrgTelemetryAndAggregationEndToEnd(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), "corp-retrospect-insights")
+	if err := os.MkdirAll(vaultDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Member 1 (alice) works in two local worktrees + an OS temp dir (which must be excluded).
+	aliceHome := t.TempDir()
+	t.Setenv("RETROSPECT_HOME", aliceHome)
+	invoke(t, "", "enable", "codex")
+	invoke(t, "", "insight", "init", "--user", "gosuda", "--dir", vaultDir)
+	invoke(t, "", "insight", "init", "--user", "alice", "--dir", vaultDir)
+
+	const aliceStream = `{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s0","turn_id":"t1","event_id":"u0_1","timestamp":"2027-01-01T00:10:00Z","type":"user_message","content":"clean task 1"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s0","turn_id":"t2","event_id":"u0_2","timestamp":"2027-01-01T00:20:00Z","type":"user_message","content":"clean task 2"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s0","turn_id":"t3","event_id":"u0_3","timestamp":"2027-01-01T00:30:00Z","type":"user_message","content":"clean task 3"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s1","turn_id":"t1","event_id":"u1","timestamp":"2027-01-01T01:00:00Z","type":"user_message","content":"래퍼 없애"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s1","turn_id":"t1","event_id":"a1","timestamp":"2027-01-01T01:00:10Z","type":"assistant_message","content":"fixed"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t1","event_id":"u1","timestamp":"2027-01-02T01:00:00Z","type":"user_message","content":"step 1"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t2","event_id":"u2","timestamp":"2027-01-02T01:01:00Z","type":"user_message","content":"step 2"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t3","event_id":"u3","timestamp":"2027-01-02T01:02:00Z","type":"user_message","content":"step 3"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t4","event_id":"u4","timestamp":"2027-01-02T01:03:00Z","type":"user_message","content":"step 4"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t5","event_id":"u5","timestamp":"2027-01-02T01:04:00Z","type":"user_message","content":"래퍼 없애 다시"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","session_id":"s2","turn_id":"t6","event_id":"u6","timestamp":"2027-01-02T01:05:00Z","type":"user_message","content":"불필요한 래퍼 없애"}
+{"schema_version":1,"source":"codex","project_id":"C:\\Users\\alice\\AppData\\Local\\Temp","session_id":"stmp","turn_id":"t1","event_id":"u1","timestamp":"2027-01-02T02:00:00Z","type":"user_message","content":"scratch run"}`
+	invoke(t, aliceStream, "import", "--source", "codex", "--format", "jsonl")
+
+	const cardJSON = `{"items":[{"scope":"taste","topic":"architecture","id":"no-wrappers","title":"Delete pass-through wrappers","rule":"Delete pass-through wrappers at call sites.","rejected":"Stateless forwarding helpers.","trigger":"Refactoring Go packages.","applied_at":"2027-01-01T12:00:00Z","watch":["래퍼* 없애*"],"evidence":[{"project_id":"C:\\Users\\alice\\gosuda-0\\net\\portal-tunnel","source":"codex","session_id":"s1","turn_id":"t1","event_id":"u1"}]}]}`
+	invoke(t, cardJSON, "insight", "upsert", "--user", "alice", "--dir", vaultDir)
+	invoke(t, "", "insight", "promote", "--from-user", "alice", "--to-user", "gosuda", "--dir", vaultDir, "--from", "taste:architecture#no-wrappers")
+
+	invoke(t, "", "insight", "telemetry", "--user", "alice", "--dir", vaultDir, "--snapshot", "2027-w01")
+	persistedAlice, err := os.ReadFile(filepath.Join(vaultDir, "alice", "telemetry", "2027-w01.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(persistedAlice), `Users`) || strings.Contains(string(persistedAlice), "AppData") || strings.Contains(string(persistedAlice), "step 1") {
+		t.Fatalf("persisted telemetry file leaked local path, scratch project, or raw prompt text:\n%s", string(persistedAlice))
+	}
+
+	// Member 2 (bob) works on macOS in a completely separate Pebble DB; raw logs stay local.
+	bobHome := t.TempDir()
+	t.Setenv("RETROSPECT_HOME", bobHome)
+	invoke(t, "", "enable", "agy")
+	invoke(t, "", "insight", "init", "--user", "bob", "--dir", vaultDir)
+	const bobStream = `{"schema_version":1,"source":"agy","project_id":"/Users/bob/0/ipc/hqq/HQQ","session_id":"sb1","turn_id":"t1","event_id":"u1","timestamp":"2027-01-02T03:00:00Z","type":"user_message","content":"validate slot index"}
+{"schema_version":1,"source":"agy","project_id":"/Users/bob/0/ipc/hqq/HQQ","session_id":"sb1","turn_id":"t1","event_id":"a1","timestamp":"2027-01-02T03:00:05Z","type":"assistant_message","content":"validated"}`
+	invoke(t, bobStream, "import", "--source", "agy", "--format", "jsonl")
+	invoke(t, "", "insight", "telemetry", "--user", "bob", "--dir", vaultDir, "--snapshot", "2027-w01")
+
+	// Organization report aggregates alice + bob without touching alice's Pebble DB.
+	var orgRep insight.OrgReport
+	orgJSON := invoke(t, "", "insight", "org-report", "--org", "gosuda", "--dir", vaultDir, "--format", "json")
+	if err := json.Unmarshal([]byte(orgJSON), &orgRep); err != nil {
+		t.Fatal(err, orgJSON)
+	}
+	// Alice had 3 non-temp sessions (3 + 1 + 6 = 10 requests); Bob had 1 session (1 request) => 4 sessions, 11 requests.
+	if len(orgRep.TelemetryMembers) != 2 || orgRep.Totals.Sessions != 4 || orgRep.Totals.Requests != 11 {
+		t.Fatalf("unexpected org totals: %+v", orgRep)
+	}
+	if len(orgRep.HotspotProjects) != 2 || orgRep.HotspotProjects[0].Project != "//net/portal-tunnel" || orgRep.HotspotProjects[0].LongSessions6Plus != 1 {
+		t.Fatalf("expected //net/portal-tunnel ranked #1 hotspot: %+v", orgRep.HotspotProjects)
+	}
+	// Pre-rule: 1/4 (0.25); Post-rule: Alice 2/6 + Bob 0/1 = 2/7 (0.2857 >= 0.25) => recurring!
+	if len(orgRep.MechanizeBacklog) != 1 || orgRep.MechanizeBacklog[0].PostHits != 2 || orgRep.MechanizeBacklog[0].PostRequests != 7 {
+		t.Fatalf("unexpected cross-member recurrence sum: %+v", orgRep.MechanizeBacklog)
+	}
+	md := invoke(t, "", "insight", "org-report", "--org", "gosuda", "--dir", vaultDir, "--format", "markdown")
+	if !strings.Contains(md, "Steering Hotspot Projects") || !strings.Contains(md, "Mechanization Backlog") {
+		t.Fatalf("unexpected markdown report:\n%s", md)
+	}
+}
