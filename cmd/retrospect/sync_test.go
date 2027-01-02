@@ -1,233 +1,174 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/gosuda/AgentRetrospect/insight"
+	"github.com/gosuda/AgentRetrospect/core"
+	"github.com/gosuda/AgentRetrospect/local"
 )
 
-func runGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=tester",
-		"GIT_AUTHOR_EMAIL=tester@example.com",
-		"GIT_COMMITTER_NAME=tester",
-		"GIT_COMMITTER_EMAIL=tester@example.com",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func TestCloneFreeSudaSyncAndMultiAgentLocalAutomation(t *testing.T) {
-	t.Setenv("RETROSPECT_HOME", t.TempDir())
-	t.Setenv("CODEX_HOME", "")
-
-	// 1. Build simulated gosuda/0 (with parentless refs/suda/main) and gosuda/1 bare repositories.
-	trunkBare := filepath.Join(t.TempDir(), "gosuda-0.git")
-	userBare := filepath.Join(t.TempDir(), "gosuda-1.git")
-	runGit(t, t.TempDir(), "init", "--bare", "--quiet", trunkBare)
-	runGit(t, t.TempDir(), "init", "--bare", "--quiet", userBare)
-
-	seedWork := t.TempDir()
-	runGit(t, seedWork, "init", "--quiet")
-	mustWrite := func(base, rel, body string) {
-		t.Helper()
-		p := filepath.Join(base, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(body), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	mustWrite(seedWork, "net/portal-tunnel/main.go", "package main\nfunc main() {}\n")
-	mustWrite(seedWork, "corp/retrospect-insights/gosuda/profile.yaml", "user: gosuda\nschema_version: 2\nscopes:\n  - global\n  - trait\n  - project\n")
-	mustWrite(seedWork, "corp/retrospect-insights/gosuda/global/architecture.md", `---
-user: gosuda
-scope: global
-topic: architecture
----
-
-## [no-wrappers] Delete stateless pass-through wrappers
-
-- **Impact**: maintainability
-- **Rule**: Keep behavior on the state owner and delete pass-through wrappers.
-- **Rejected**: Mechanical forwarding helpers with no state.
-- **Trigger**: Splitting or refactoring Go packages.
-- **Verify**: Trace option precedence and call sites from raw diff without reading PR narrative.
-- **State**: active
-- **Applied-At**: 2027-01-01T00:00:00Z
-- **Watch**: "래퍼* 없애*"
-- **Evidence**:
-  - `+"`project=github.com/gosuda/portal-tunnel source=codex session=s0 turn=t0 event=u0`"+`
-`)
-	runGit(t, seedWork, "add", "-A")
-	treeSHA := runGit(t, seedWork, "write-tree")
-	// Create parentless snapshot commit matching gosuda/0's refs/suda/main contract.
-	sudaMainCommit := runGit(t, seedWork, "commit-tree", treeSHA, "-m", "trunk snapshot")
-	runGit(t, seedWork, "push", "--quiet", trunkBare, sudaMainCommit+":refs/suda/main")
-
-	// 2. Simulate member laptop (alice) with NO gosuda/0 clone, existing personal Codex/Claude rules,
-	// and local Codex + Antigravity + WebJjonku logs.
-	aliceHome := t.TempDir()
-	mustWrite(aliceHome, ".codex/AGENTS.md", "# Alice personal Codex instructions\nKeep concise.\n")
-	mustWrite(aliceHome, ".claude/CLAUDE.md", "# Alice personal Claude instructions\nPrefer Go stdlib.\n")
-	if err := os.MkdirAll(filepath.Join(aliceHome, ".gemini"), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	mustWrite(aliceHome, ".codex/sessions/2027/01/rollout-1.jsonl", `{"type":"session_meta","payload":{"id":"cx-alice-1","cwd":"/Users/alice/gosuda-0/net/portal-tunnel"}}
-{"type":"event_msg","timestamp":"2027-01-02T01:00:00Z","payload":{"type":"user_message","message":"불필요한 래퍼 없애"}}`)
-
-	const agyUUID = "3571a0bf-379c-48ad-8e80-05439f717ded"
-	mustWrite(aliceHome, ".gemini/antigravity-cli/brain/"+agyUUID+"/.system_generated/logs/transcript_full.jsonl",
-		`{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2027-01-02T02:00:00Z","content":"<user_information>\nCommand Working Directory: /Users/alice/0/ipc/hqq/HQQ\n</user_information>"}
-{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2027-01-02T02:00:01Z","content":"<USER_REQUEST>Validate slot header</USER_REQUEST>"}
-{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2027-01-02T02:00:05Z","content":"Validated slot header."}`)
-
-	mustWrite(aliceHome, ".config/webjjonku/audit.jsonl",
-		`{"timestamp":"2027-01-02T03:00:00Z","callId":"w1","chatId":"c_123456abcdef","tool":"get_agent_brief","status":"ok","workspace":"/Users/alice/0/net/portal-tunnel","summary":"brief"}
-{"timestamp":"2027-01-02T03:00:10Z","callId":"w2","chatId":"c_123456abcdef","tool":"exec_command","status":"ok","workspace":"/Users/alice/0/net/portal-tunnel","summary":"go test ./..."}`)
-
-	work := t.TempDir()
-	runGit(t, work, "init", "--quiet")
-	runGit(t, work, "remote", "add", "origin", "https://github.com/gosuda/portal-tunnel.git")
-	mustWrite(work, "AGENTS.md", "Project rules\n")
-	mustWrite(aliceHome, ".agents/insights/alice/private.txt", "must not leave this device")
-	mustWrite(aliceHome, ".codex/sessions/private.jsonl", `{"type":"session_meta","payload":{"id":"private","cwd":"/Users/alice/personal/portal-tunnel"}}
-{"type":"event_msg","timestamp":"2027-01-02T01:00:00Z","payload":{"type":"user_message","message":"래퍼 없애"}}`)
-	for _, src := range []string{"codex", "agy", "webjjonku"} {
-		invoke(t, "", "enable", src)
-	}
-	// 3. Run 'retrospect sync' against isolated local repositories.
-	rawOut := invoke(t, "", "sync",
-		"--user", "alice",
-		"--org", "gosuda",
-		"--home", aliceHome,
-		"--trunk-url", trunkBare,
-		"--user-url", userBare,
-		"--snapshot", "2027-w01", "--project", "//net/portal-tunnel", "--publish",
-		"--workspace", work,
-	)
-	var res OrgSyncResult
-	if err := json.Unmarshal([]byte(rawOut), &res); err != nil {
-		t.Fatalf("unmarshal sync result: %v\n%s", err, rawOut)
-	}
-	if !res.RemotePulled || res.ActiveRules != 1 || res.PushStatus != "land_requested" || res.Scan.TotalAdded == 0 {
-		t.Fatalf("unexpected sync result: %+v", res)
-	}
-
-	// 4. Verify non-destructive multi-agent rule deployment & verifier probes.
-	codexRules, err := os.ReadFile(filepath.Join(aliceHome, ".codex", "AGENTS.md"))
+func TestScanCheckpointsRespectProjectSelection(t *testing.T) {
+	s, err := local.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(codexRules), "# Alice personal Codex instructions") ||
-		strings.Contains(string(codexRules), "no-wrappers") {
-		t.Fatalf("codex AGENTS.md lost personal rules or missed synced judgment:\n%s", string(codexRules))
-	}
-	claudeRules, err := os.ReadFile(filepath.Join(aliceHome, ".claude", "CLAUDE.md"))
-	if err != nil {
+	if err := s.SetSources([]string{"codex"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(claudeRules), "# Alice personal Claude instructions") ||
-		strings.Contains(string(claudeRules), "no-wrappers") {
-		t.Fatalf("claude CLAUDE.md lost personal rules or missed synced judgment:\n%s", string(claudeRules))
-	}
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md", ".agents/rules/gosuda-judgment.md"} {
-		raw, err := os.ReadFile(filepath.Join(work, name))
-		if err != nil || !strings.Contains(string(raw), "[global:architecture#no-wrappers]") ||
-			(name == "AGENTS.md" && !strings.Contains(string(raw), "Project rules")) {
-			t.Fatalf("incorrect scoped file %s: %s %v", name, raw, err)
-		}
-	}
-	verifier := invoke(t, "", "insight", "mount", "--user", "gosuda", "--project", "portal-tunnel", "--role", "verifier")
-	if !strings.Contains(verifier, "Trace option precedence and call sites from raw diff") {
-		t.Fatalf("missing workspace verifier probe: %s", verifier)
-	}
-	if _, err := os.Stat(filepath.Join(aliceHome, ".codex", "skills", "agent-retrospect-pr", "SKILL.md")); err != nil {
-		t.Fatalf("expected skill installed in ~/.codex/skills: %v", err)
-	}
-
-	// 5. Verify suda-lander invariants on gosuda/1 refs/heads/land/retrospect-sync-alice:
-	// - single root commit equal to sudaMainCommit
-	// - net/portal-tunnel/main.go untouched
-	// - ONLY corp/retrospect-insights/alice/** changed!
-	roots := runGit(t, userBare, "rev-list", "--max-parents=0", "refs/heads/land/retrospect-sync-alice")
-	if roots != sudaMainCommit {
-		t.Fatalf("lander single-root invariant broken: got roots=%q, want %q", roots, sudaMainCommit)
-	}
-	changedPaths := runGit(t, userBare, "diff-tree", "-r", "--name-only", sudaMainCommit, "refs/heads/land/retrospect-sync-alice")
-	const snapshot = "corp/retrospect-insights/alice/telemetry/2027-w01.json"
-	if changedPaths != snapshot {
-		t.Fatalf("publication must update only one snapshot: %s", changedPaths)
-	}
-	var snap insight.TelemetrySnapshot
-	data := runGit(t, userBare, "show", "refs/heads/land/retrospect-sync-alice:"+snapshot)
-	if err := json.Unmarshal([]byte(data), &snap); err != nil || snap.Totals.Requests != 1 || snap.Totals.Sessions != 1 ||
-		strings.Contains(data, "래퍼") || strings.Contains(data, "stateless pass-through") ||
-		len(snap.Projects) != 1 || snap.Projects[0].Project != "//net/portal-tunnel" || len(snap.Recurrence) != 1 ||
-		snap.Recurrence[0].PostRequests != 1 || len(snap.Recurrence[0].Projects) != 1 {
-		t.Fatalf("tool activity or unrelated project in publication: %s (%v)", data, err)
-	}
-	portalBlob := runGit(t, userBare, "show", "refs/heads/land/retrospect-sync-alice:net/portal-tunnel/main.go")
-	if !strings.Contains(portalBlob, "package main") {
-		t.Fatalf("unrelated monorepo file lost in candidate tree: %q", portalBlob)
-	}
-
-	// 6. Second 'retrospect scan' skips unchanged files via scan_state.json.
-	var scan2 ScanResult
-	if err := json.Unmarshal([]byte(invoke(t, "", "scan", "--home", aliceHome)), &scan2); err != nil {
-		t.Fatal(err)
-	}
-	if scan2.TotalAdded != 0 || len(scan2.Sources) != 3 {
-		t.Fatalf("unexpected second scan: %+v", scan2)
-	}
-	for _, src := range scan2.Sources {
-		if src.Files != 0 || src.Unchanged == 0 {
-			t.Fatalf("unchanged source was replayed: %+v", src)
-		}
-	}
-	mustWrite(aliceHome, ".config/webjjonku/audit.jsonl", `{"timestamp":"2027-01-02T04:00:00Z","callId":"w3","chatId":"c_123456abcdef","tool":"update_plan","workspace":"/Users/alice/0/net/portal-tunnel"}`)
-	if err := json.Unmarshal([]byte(invoke(t, "", "scan", "--home", aliceHome)), &scan2); err != nil || scan2.TotalAdded != 1 {
-		t.Fatalf("updated audit should add a single non-human event: %+v %v", scan2, err)
-	}
-}
-
-func TestSyncRequiresExplicitBoundaries(t *testing.T) {
-	t.Setenv("RETROSPECT_HOME", t.TempDir())
 	home := t.TempDir()
-	foreign := t.TempDir()
-	runGit(t, foreign, "init", "--quiet")
-	runGit(t, foreign, "remote", "add", "origin", "https://github.com/other/app.git")
-	for _, args := range [][]string{
-		{"--publish"}, {"--publish", "--project", "github.com/other/app"},
-		{"--offline", "--workspace", foreign}, {"--offline", "--publish", "--project", "//net/app"},
-	} {
-		cmd := append([]string{"sync", "--home", home, "--user", "alice", "--dry-run"}, args...)
-		if err := run(t.Context(), cmd, strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}); err == nil {
-			t.Fatalf("accepted invalid sync boundary %v", args)
+	logs := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(logs, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []string{"app-a", "app-b"} {
+		b, err := s.UpsertBinding(core.ProjectBinding{Path: t.TempDir(), Project: project})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd, _ := json.Marshal(b.Path)
+		data := `{"type":"session_meta","timestamp":"2025-01-01T01:00:00Z","payload":{"id":"session","cwd":` + string(cwd) + `}}
+{"type":"event_msg","timestamp":"2025-01-01T01:00:01Z","payload":{"type":"user_message","message":"Keep the wire format stable"}}`
+		if err := os.WriteFile(filepath.Join(logs, project+".jsonl"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	invoke(t, "", "sync", "--home", home, "--user", "alice", "--dry-run")
-	if files, err := os.ReadDir(home); err != nil || len(files) != 0 {
-		t.Fatalf("dry run changed home: %v %v", files, err)
+	env := Env{Store: s, HomeDir: home}
+	scan := func(projects ...string) ScanSummary {
+		t.Helper()
+		summary, err := env.ScanLocalLogs(t.Context(), ScanOptions{Projects: projects})
+		if err != nil || len(summary.Sources) != 1 || summary.Sources[0].Errors != 0 {
+			t.Fatalf("scan %v: %+v, %v", projects, summary, err)
+		}
+		return summary
 	}
-	var local OrgSyncResult
-	if err := json.Unmarshal([]byte(invoke(t, "", "sync", "--home", home, "--user", "alice", "--offline")), &local); err != nil ||
-		local.PushStatus != "skipped" || local.SnapshotPath != "" || len(local.Scan.EnabledSources) != 0 {
-		t.Fatalf("unexpected automatic collection or publication: %+v %v", local, err)
+	if first := scan("app-a"); first.TotalAdded != 1 {
+		t.Fatal(first)
+	}
+	if rows, err := s.Events("app-b"); err != nil || len(rows) != 0 {
+		t.Fatalf("first selection imported B: %+v, %v", rows, err)
+	}
+	if second := scan("app-b"); second.TotalAdded != 1 {
+		t.Fatalf("B skipped after scanning A: %+v", second)
+	}
+	scan("app-a", "app-b")
+	if reordered := scan("app-b", "app-a", "app-a"); reordered.Sources[0].Unchanged != 2 {
+		t.Fatalf("equivalent selection rescanned files: %+v", reordered)
+	}
+}
+
+func TestSyncRespectsBoundCollectionPolicy(t *testing.T) {
+	home, host, repo := t.TempDir(), t.TempDir(), t.TempDir()
+	gitExec(t, repo, "init", "--quiet")
+	gitExec(t, repo, "remote", "add", "origin", "https://github.com/gosuda/app.git")
+	runCLI(t, home, "", "bind", repo, "--user", "alice", "--vault", t.TempDir(), "--source", "codex", "--trait", "go", "--exclude")
+	runCLI(t, home, "", "sync", "--offline", "--user-home", host, "--workspace", repo, "--trait", "rust")
+	s, err := local.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.ReadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, ok := local.ResolveBinding(st.Bindings, repo)
+	if !ok || !b.Exclude || b.Remote != "github.com/gosuda/app" || !slices.Equal(b.Traits, []string{"go"}) {
+		t.Fatalf("sync overwrote binding: %+v", b)
+	}
+	counts, err := s.AppendEvents("codex", "", nil, []core.Event{{Workspace: repo, Session: "s", ID: "e", Turn: "t", Time: time.Unix(10, 0), Origin: core.OriginHuman, Content: "Omit this checkout"}})
+	if err != nil || counts.Skipped != 1 || counts.Added != 0 {
+		t.Fatalf("excluded checkout collected: %+v, %v", counts, err)
+	}
+}
+
+func TestSyncDryRunCannotMutate(t *testing.T) {
+	root := t.TempDir()
+	home, host := filepath.Join(root, "store"), filepath.Join(root, "host")
+	t.Setenv("RETROSPECT_HOME", home)
+	for _, mode := range [][]string{
+		{"--skills-dir", filepath.Join(root, "skills")}, {"--auto-tick"},
+		{"--file", filepath.Join(root, "missing"), "--source", "codex"}, {"--stdin", "--source", "codex"},
+	} {
+		args := append([]string{"sync", "--dry-run"}, mode...)
+		err := run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--dry-run") {
+			t.Fatalf("%v did not reject unsupported preview: %v", args, err)
+		}
+	}
+	runCLI(t, home, "", "sync", "--dry-run", "--user", "alice", "--user-home", host, "--vault", filepath.Join(root, "vault"), "--project", "github.com/gosuda/app")
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("preview left files behind: %v, %v", entries, err)
+	}
+}
+
+func TestAutomationRevocationAndReplacement(t *testing.T) {
+	home, repo := t.TempDir(), t.TempDir()
+	gitExec(t, repo, "init", "--quiet")
+	gitExec(t, repo, "remote", "add", "origin", "https://github.com/gosuda/app.git")
+	runCLI(t, home, "", "bind", repo, "--user", "alice", "--source", "claude")
+	s, err := local.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := func() local.State {
+		t.Helper()
+		st, err := s.ReadState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	runCLI(t, home, "", "bind", "--auto", "on", "--manual-timer", "--source", "claude,codex", "--publish", "--estimate")
+	first := state()
+	if first.Auto == nil || !slices.Equal(first.EnabledSources, []string{"claude", "codex"}) {
+		t.Fatal(first)
+	}
+	stale := *first.Auto
+	stale.PublishedAt = time.Unix(100, 0).UTC()
+	runCLI(t, home, "", "bind", "--auto", "off")
+	if err := s.FinishAutoTick(stale); err == nil {
+		t.Fatal("disabled tick committed progress")
+	}
+	if st := state(); st.Auto != nil || !slices.Equal(st.EnabledSources, []string{"claude"}) {
+		t.Fatalf("revoked policy or grants restored: %+v", st)
+	}
+	runCLI(t, home, "", "bind", "--auto", "on", "--manual-timer", "--source", "codex,omp")
+	if err := s.FinishAutoTick(stale); err == nil {
+		t.Fatal("previous enrollment committed progress to new enrollment")
+	}
+	current := state().Auto
+	if current == nil || current.Estimate || current.Publish || !current.PublishedAt.IsZero() {
+		t.Fatalf("new policy overwritten: %+v", current)
+	}
+	runCLI(t, home, "", "bind", "--source", "omp")
+	current.PendingIdle = false
+	if err := s.FinishAutoTick(*current); err != nil || state().Auto.PendingIdle {
+		t.Fatalf("active tick failed to commit: %v", err)
+	}
+	runCLI(t, home, "", "bind", "--auto", "off")
+	if st := state(); !slices.Equal(st.EnabledSources, []string{"claude", "omp"}) {
+		t.Fatalf("explicit source grants changed: %v", st.EnabledSources)
+	}
+}
+
+func TestAutoTickRefusesReplacedCheckout(t *testing.T) {
+	home, repo := t.TempDir(), t.TempDir()
+	gitExec(t, repo, "init", "--quiet")
+	gitExec(t, repo, "remote", "add", "origin", "https://github.com/gosuda/app.git")
+	runCLI(t, home, "", "bind", repo, "--user", "alice", "--source", "codex", "--auto", "on", "--manual-timer")
+	gitExec(t, repo, "remote", "set-url", "origin", "https://github.com/gosuda/other.git")
+	err := run(t.Context(), []string{"sync", "--auto-tick", "--user-home", t.TempDir(), "--trunk-url", t.TempDir()}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "workspace") {
+		t.Fatalf("changed origin not rejected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "suda-cache.git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refresh attempted before validating workspace: %v", err)
 	}
 }

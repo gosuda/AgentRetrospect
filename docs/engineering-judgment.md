@@ -53,7 +53,7 @@ Automate stable checks in the repository's existing workflow. Use focused checks
 
 An old request to remove a compatibility wrapper and a later request to support older clients may express the same principle: keep internal structure simple while preserving public behavior. Check who depended on each contract. The date alone cannot tell you whether a preference changed.
 
-Use [conversation exploration](../README.md#explore-from-the-terminal) to read the exchanges before choosing a category. If the evidence suggests an unusual distinction, such as `contract-scope=external`, label only the material needed to examine it. An observation can stand on its own. A saved finding points back to the evidence; a developer-approved plan affects future handoffs. Neither needs to become a permanent project instruction.
+Use [conversation exploration](../README.md#cli-reference-6-domain-commands--mcp) to read the exchanges before choosing a category. If the evidence suggests an unusual distinction, such as `contract-scope=external`, label only the material needed to examine it. An observation can stand on its own. A saved finding points back to the evidence; a developer-approved plan affects future handoffs. Neither needs to become a permanent project instruction.
 
 Write down the reason for a decision when the implementation cannot explain it. For example, a test can show which versions interoperate, but it may not explain why a partner cannot upgrade yet or when the compatibility layer can be removed.
 

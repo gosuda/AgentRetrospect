@@ -1,1 +1,4 @@
-skill/**/*.md text eol=lf
+*.go text eol=lf
+*.jsonl text eol=lf
+vault/skills/**/*.md text eol=lf
+
