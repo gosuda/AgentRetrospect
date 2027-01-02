@@ -94,6 +94,23 @@ func TestJSONKVPrivacyAndDeletion(t *testing.T) {
 	}
 }
 
+func TestImportProjectsRejectsEmptyScope(t *testing.T) {
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Configure("enable", "local"); err != nil {
+		t.Fatal(err)
+	}
+	e := action.Event{Version: 1, Source: "local", Project: "app", Session: "s", Turn: "t", ID: "u", Time: time.Unix(1, 0), Type: action.User, Content: "private"}
+	if _, err := s.ImportProjects("local", nil, []action.Event{e}); err == nil {
+		t.Fatal("empty scope permitted unrestricted collection")
+	}
+	if st, err := s.Status(); err != nil || len(st.Sessions) != 0 {
+		t.Fatalf("unexpected stored sessions: %+v %v", st.Sessions, err)
+	}
+}
+
 func TestVerifyInsightCitationsAndDefaults(t *testing.T) {
 	dir := t.TempDir()
 	s, err := store.Open(dir)

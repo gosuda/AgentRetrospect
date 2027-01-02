@@ -591,10 +591,14 @@ func runOrgSync(ctx context.Context, db store.Store, opts orgSyncOptions) (OrgSy
 	var snap insight.TelemetrySnapshot
 	var snapID, snapPath string
 	if len(opts.Projects) > 0 {
+		canonical, err := buildStoreCanonicalMap(ctx, db)
+		if err != nil {
+			return OrgSyncResult{}, err
+		}
 		snapID = firstNonEmpty(opts.SnapshotID, "latest")
 		snap, err = insight.CollectTelemetry(db, v, insight.TelemetryOptions{
 			User: user, SnapshotID: snapID, Projects: opts.Projects,
-			EvalUsers: []string{org}, CanonicalMap: buildStoreCanonicalMap(ctx, db),
+			EvalUsers: []string{org}, CanonicalMap: canonical,
 		})
 		if err != nil {
 			return OrgSyncResult{}, err

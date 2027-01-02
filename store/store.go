@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"time"
@@ -63,6 +64,20 @@ func (s Store) Configure(command, name string) error {
 	})
 }
 
+// EnabledSources reads collection policy without enumerating stored sessions.
+func (s Store) EnabledSources() ([]string, error) {
+	var sources []string
+	err := s.view(func(db *pebble.DB) error {
+		p, err := settings(db)
+		if err != nil {
+			return err
+		}
+		sources = slices.Sorted(maps.Keys(p.Enabled))
+		return nil
+	})
+	return sources, err
+}
+
 func (s Store) Enabled(source string) error {
 	return s.view(func(db *pebble.DB) error {
 		p, err := settings(db)
@@ -93,6 +108,19 @@ type Session struct {
 // Import commits an entire input or nothing. Zero-count sessions are deletion
 // markers: watching an unchanged source must not silently restore them.
 func (s Store) Import(source, project string, items []action.Event) (Counts, error) {
+	return s.importEvents(source, project, items, nil)
+}
+
+// ImportProjects restricts automatic collection to enrolled projects. A confirmed
+// workspace mapping can change the destination after the caller filters events.
+func (s Store) ImportProjects(source string, projects []string, items []action.Event) (Counts, error) {
+	if len(projects) == 0 {
+		return Counts{}, errors.New("empty project scope")
+	}
+	return s.importEvents(source, "", items, projects)
+}
+
+func (s Store) importEvents(source, project string, items []action.Event, projects []string) (Counts, error) {
 	var counts Counts
 	err := s.update(func(b *pebble.Batch) error {
 		p, err := settings(b)
@@ -138,6 +166,10 @@ func (s Store) Import(source, project string, items []action.Event) (Counts, err
 			}
 			if err := e.Prepare(source, target); err != nil {
 				return fmt.Errorf("item %d: %w", i+1, err)
+			}
+			if projects != nil && !slices.Contains(projects, e.Project) {
+				counts.Skipped++
+				continue
 			}
 			if e.Project != lastProject || e.Session != lastID {
 				if err := flush(); err != nil {
@@ -346,12 +378,8 @@ func (s Store) Status() (Status, error) {
 		out.DefaultUser = p.DefaultUser
 		out.InsightsDir = p.InsightsDir
 		out.SyncTargets = slices.Clone(p.SyncTargets)
-		for k := range p.Enabled {
-			out.Enabled = append(out.Enabled, k)
-		}
-		for k := range p.Excluded {
-			out.Excluded = append(out.Excluded, k)
-		}
+		out.Enabled = slices.AppendSeq(out.Enabled, maps.Keys(p.Enabled))
+		out.Excluded = slices.AppendSeq(out.Excluded, maps.Keys(p.Excluded))
 		slices.Sort(out.Enabled)
 		slices.Sort(out.Excluded)
 		return scan(db, []string{"session"}, func(k, v []byte) error {
@@ -374,8 +402,17 @@ func (s Store) Events(project string) ([]action.Event, error) {
 	err := s.ScanEvents(project, time.Time{}, time.Time{}, func(e action.Event) error { events = append(events, e); return nil })
 	return events, err
 }
+
 func (s Store) SessionEvents(project, source, session, turn string) ([]action.Event, error) {
-	return s.events([]string{"event", project, source, session}, turn)
+	rows, err := s.sessionRows(project, source, session, turn, time.Time{}, time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]action.Event, len(rows))
+	for i := range rows {
+		out[i] = rows[i].Event
+	}
+	return out, nil
 }
 
 // ScanSession reads only one session's events instead of walking the project timeline.
@@ -383,47 +420,48 @@ func (s Store) ScanSession(project, source, session string, from, until time.Tim
 	if !action.ValidID(project) {
 		return errors.New("invalid project ID")
 	}
-	rows, err := s.events([]string{"event", project, source, session}, "")
+	rows, err := s.sessionRows(project, source, session, "", from, until)
 	if err != nil {
 		return err
 	}
-	for _, e := range rows {
-		if !from.IsZero() && e.Time.Before(from) || !until.IsZero() && !e.Time.Before(until) {
-			continue
-		}
-		if err := visit(e); err != nil {
+	for i := range rows {
+		if err := visit(rows[i].Event); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s Store) events(prefix []string, turn string) ([]action.Event, error) {
+// A session outside the requested window is empty, not missing. Retain only
+// matching rows and release the database lock before invoking the visitor.
+func (s Store) sessionRows(project, source, session, turn string, from, until time.Time) ([]record, error) {
 	var rows []record
+	found := false
 	err := s.view(func(db *pebble.DB) error {
-		return scan(db, prefix, func(_, v []byte) error {
+		return scan(db, []string{"event", project, source, session}, func(_, v []byte) error {
 			var row record
 			if json.Unmarshal(v, &row) != nil {
 				return errors.New("invalid stored event")
 			}
-			if turn == "" || row.Turn == turn {
-				rows = append(rows, row)
+			if turn != "" && row.Turn != turn {
+				return nil
 			}
+			found = true
+			if (!from.IsZero() && row.Time.Before(from)) || (!until.IsZero() && !row.Time.Before(until)) {
+				return nil
+			}
+			rows = append(rows, row)
 			return nil
 		})
 	})
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
+	if !found {
 		return nil, ErrNoEvents
 	}
 	slices.SortFunc(rows, func(a, b record) int {
-		return cmp.Or(a.Time.Compare(b.Time), cmp.Compare(a.Source, b.Source), cmp.Compare(a.Session, b.Session), cmp.Compare(a.Sequence, b.Sequence))
+		return cmp.Or(a.Time.Compare(b.Time), cmp.Compare(a.Sequence, b.Sequence))
 	})
-	out := make([]action.Event, len(rows))
-	for i := range rows {
-		out[i] = rows[i].Event
-	}
-	return out, nil
+	return rows, nil
 }

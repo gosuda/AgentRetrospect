@@ -30,75 +30,92 @@ type transcriptRow struct {
 	} `json:"-"`
 }
 
-func (r transcriptRow) visible(user, cursor bool) (string, error) {
-	raw := r.Message.Content
-	if len(raw) == 0 {
-		return "", nil
-	}
-	var blocks []struct {
-		Type, Text         string
-		Synthetic, Ignored bool
-	}
-	if raw[0] == '"' {
-		var text string
-		if json.Unmarshal(raw, &text) != nil {
-			return "", errors.New("invalid message text")
-		}
-		return displayText(text, user, cursor), nil
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return "", errors.New("invalid message blocks")
-	}
-	var parts []string
-	for _, b := range blocks {
-		if b.Type != "text" || b.Synthetic || b.Ignored {
-			continue
-		}
-		if text := displayText(b.Text, user, cursor); text != "" {
-			if user && cursor && strings.Contains(b.Text, "<user_query>") {
-				return text, nil
-			}
-			parts = append(parts, text)
-		}
-	}
-	return strings.Join(parts, "\n"), nil
+type textBlock struct {
+	Type               string
+	Text               *string // distinguish missing/null text from a known empty string
+	Synthetic, Ignored bool
 }
 
-func displayText(text string, user, cursor bool) string {
-	text = strings.TrimSpace(text)
-	if !user {
+func (b *textBlock) visibleText() string {
+	if b.Type != "text" || b.Text == nil || b.Synthetic || b.Ignored {
+		return ""
+	}
+	return *b.Text
+}
+
+// Keep the original blocks for layout diagnostics and Cursor's request clock.
+type messageContent struct {
+	plain  *string
+	blocks []textBlock
+}
+
+func (c *messageContent) decode(raw json.RawMessage) error {
+	if len(raw) > 0 && raw[0] == '"' {
+		return json.Unmarshal(raw, &c.plain)
+	}
+	return json.Unmarshal(raw, &c.blocks)
+}
+
+func appendText(dst *strings.Builder, text string) {
+	if text == "" {
+		return
+	}
+	if dst.Len() > 0 {
+		dst.WriteByte('\n')
+	}
+	dst.WriteString(text)
+}
+
+func (c *messageContent) visible(user, cursor bool) string {
+	if c.plain != nil {
+		text, _ := displayText(*c.plain, user, cursor)
 		return text
+	}
+	var parts strings.Builder
+	for i := range c.blocks {
+		text, query := displayText(c.blocks[i].visibleText(), user, cursor)
+		if query {
+			// Even an empty or truncated query must not expose adjacent context.
+			return text
+		}
+		appendText(&parts, text)
+	}
+	return parts.String()
+}
+
+func displayText(text string, user, cursor bool) (visible string, query bool) {
+	text = strings.TrimSpace(text)
+	if !user || text == "" {
+		return text, false
 	}
 	if cursor {
 		if _, tail, ok := strings.Cut(text, "<user_query>"); ok {
 			body, _, closed := strings.Cut(tail, "</user_query>")
 			if !closed {
-				return ""
+				return "", true
 			}
-			return strings.TrimSpace(body)
+			return strings.TrimSpace(body), true
 		}
 	}
 	for _, prefix := range []string{"<system-reminder>", "<local-command-", "<command-", "<task-notification>", "<teammate-message", "<environment_details>", "<timestamp>", "<user_info>", "<attached_files>", "<open_and_recently_viewed_files>", "[Request interrupted by user", "This session is being continued from a previous conversation"} {
 		if strings.HasPrefix(text, prefix) {
-			return ""
+			return "", false
 		}
 	}
-	return text
+	return text, false
 }
 
 var cursorClock = regexp.MustCompile(`^<timestamp>([^<]+) [(]UTC([+-])([0-9]{1,2})(?::([0-9]{2}))?[)]</timestamp>`)
 
 // Some local Cursor transcripts have only a minute-precision user clock.
-func cursorTime(raw json.RawMessage) time.Time {
-	var blocks []struct{ Type, Text string }
-	if json.Unmarshal(raw, &blocks) != nil {
-		return time.Time{}
-	}
-	for _, b := range blocks {
-		if b.Type != "text" {
+func cursorTime(blocks []textBlock) time.Time {
+	for i := range blocks {
+		// Timestamp metadata need not be displayable user text.
+		b := &blocks[i]
+		if b.Type != "text" || b.Text == nil {
 			continue
 		}
-		m := cursorClock.FindStringSubmatch(strings.TrimSpace(b.Text))
+		m := cursorClock.FindStringSubmatch(strings.TrimSpace(*b.Text))
 		if m == nil {
 			continue
 		}
@@ -170,6 +187,9 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 		role := row.Type
 		if cursor {
 			if row.StreamID != "" {
+				if row.SessionID != "" && row.SessionID != row.StreamID {
+					return fmt.Errorf("mixed Cursor sessions at record %d", n)
+				}
 				row.SessionID = row.StreamID
 			}
 			if role == "" {
@@ -198,7 +218,7 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 		if json.Unmarshal(row.Payload, &row.Message) != nil {
 			return fmt.Errorf("invalid %s message at record %d", source, n)
 		}
-		if row.Message.Role != "" && row.Message.Role != role {
+		if (cursor && row.Role != "" && row.Role != role) || (row.Message.Role != "" && row.Message.Role != role) {
 			d.Unknown++
 			continue
 		}
@@ -224,17 +244,11 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 			return fmt.Errorf("missing message uuid at record %d", n)
 		}
 		user := role == "user"
-		text, err := row.visible(user, cursor)
-		if err != nil {
-			return err
+		var content messageContent
+		if raw := row.Message.Content; len(raw) != 0 && content.decode(raw) != nil {
+			return fmt.Errorf("invalid %s message blocks at record %d", source, n)
 		}
-		if row.unknownContent() {
-			if text == "" {
-				d.Unknown++
-			} else {
-				d.Partial++
-			}
-		}
+		text := content.visible(user, cursor)
 		if parent := parents[row.ParentUUID]; parent != "" {
 			turn = parent
 		}
@@ -244,7 +258,15 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 		if !cursor {
 			parents[eventID] = turn
 		}
-		if text == "" || turn == "" {
+		visible := text != "" && turn != ""
+		if content.unknownLayout() {
+			if visible {
+				d.Partial++
+			} else {
+				d.Unknown++
+			}
+		}
+		if !visible {
 			continue
 		}
 		e := action.Event{Version: 1, Source: source, Session: session, Workspace: cwd, ID: eventID, Turn: turn, Content: text, Time: row.Timestamp, Type: action.User}
@@ -262,7 +284,7 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 				e.Time = time.UnixMilli(*row.Millis).UTC()
 			} else if user {
 				e.TimeOrigin = "request_clock"
-				e.Time = cursorTime(row.Message.Content)
+				e.Time = cursorTime(content.blocks)
 			} else {
 				e.TimeOrigin = "inherited"
 				e.Time = requestTime
@@ -285,22 +307,14 @@ func transcript(r io.Reader, source string, emit func(action.Event) error, d *Di
 	}
 }
 
-func (r transcriptRow) unknownContent() bool {
-	raw := r.Message.Content
-	if len(raw) == 0 || string(raw) == "null" {
-		return true
-	}
-	if raw[0] == '"' {
+func (c *messageContent) unknownLayout() bool {
+	if c.plain != nil {
 		return false
 	}
-	var parts []struct {
-		Type string
-		Text *string
-	}
-	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+	if len(c.blocks) == 0 {
 		return true
 	}
-	for _, p := range parts {
+	for _, p := range c.blocks {
 		switch p.Type {
 		case "text":
 			if p.Text == nil {

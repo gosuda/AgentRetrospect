@@ -66,7 +66,7 @@ func installSchedule(ctx context.Context, exe, home string) error {
 		if err != nil {
 			return err
 		}
-		if err := writeScheduleFile(path, launchAgent(id, exe, home, schedulePath())); err != nil {
+		if err := writePrivateFile(path, []byte(launchAgent(id, exe, home, schedulePath()))); err != nil {
 			return err
 		}
 		if err := unloadAgent(ctx, id); err != nil {
@@ -78,10 +78,10 @@ func installSchedule(ctx context.Context, exe, home string) error {
 		if err != nil {
 			return err
 		}
-		if err := writeScheduleFile(base+".service", systemdService(exe, home, schedulePath())); err != nil {
+		if err := writePrivateFile(base+".service", []byte(systemdService(exe, home, schedulePath()))); err != nil {
 			return err
 		}
-		if err := writeScheduleFile(base+".timer", systemdTimer); err != nil {
+		if err := writePrivateFile(base+".timer", []byte(systemdTimer)); err != nil {
 			return err
 		}
 		if err := scheduleCommand(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
@@ -216,23 +216,6 @@ func systemdService(exe, home, path string) string {
 	quote := func(s string) string { return strconv.Quote(strings.ReplaceAll(s, "%", "%%")) }
 	return "[Service]\nType=oneshot\nEnvironment=" + quote("PATH="+path) +
 		"\nExecStart=" + quote(":"+exe) + " automation tick --home " + quote(home) + "\n"
-}
-
-func writeScheduleFile(path, content string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".retrospect-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.WriteString(content)
-	if err := errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
 }
 
 func removeScheduleFile(path string) error {

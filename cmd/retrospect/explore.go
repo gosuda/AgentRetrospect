@@ -65,57 +65,93 @@ func (p page) size() (int, error) {
 	return p.Limit, nil
 }
 
-type queryMatcher struct {
-	terms []*regexp.Regexp
-	words store.WordQuery
-	useW  bool
-}
-
-func (q searchQuery) compile() ([]string, queryMatcher, error) {
-	terms := q.normalizedTerms()
-	if q.Words {
-		words, err := store.ParseWords(terms...)
-		if err != nil {
-			return nil, queryMatcher{}, err
-		}
-		return terms, queryMatcher{words: words, useW: true}, nil
-	}
-	matchers, err := store.CompileTerms(terms)
+func (q searchQuery) pageSize() (int, error) {
+	n, err := q.size()
 	if err != nil {
-		return nil, queryMatcher{}, err
+		return 0, err
 	}
-	return terms, queryMatcher{terms: matchers}, nil
-}
-
-func (m queryMatcher) active() bool {
-	return m.useW || len(m.terms) > 0
-}
-
-func (m queryMatcher) index(content string) int {
-	if m.useW {
-		return m.words.Index(content)
+	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
+		return 0, errors.New("use role user or assistant")
 	}
-	return matchTerms(m.terms, content)
+	return n, nil
 }
 
-func (q searchQuery) walk(db store.Store, project string, visit func(action.Event) error) error {
-	return q.walkMatcher(db, project, nil, queryMatcher{}, false, visit)
+type queryMatcher struct {
+	terms     []string
+	literals  []*regexp.Regexp
+	words     *store.WordQuery
+	eventType string
+	model     string
+}
+
+func (q searchQuery) compile() (queryMatcher, error) {
+	m := queryMatcher{model: q.Model}
+	if q.Role != "" {
+		m.eventType = q.Role + "_message"
+	}
+	if q.Words {
+		// ParseWords limits distinct words, not the number of input phrases.
+		inputs := q.Terms
+		if q.Text != "" {
+			inputs = slices.Concat([]string{q.Text}, inputs)
+		}
+		words, err := store.ParseWords(inputs...)
+		m.words = &words
+		return m, err
+	}
+	m.terms = q.literalTerms()
+	var err error
+	m.literals, err = store.CompileTerms(m.terms)
+	return m, err
+}
+
+// Role and model constrain matches, not the surrounding context.
+func (m *queryMatcher) index(e *action.Event) int {
+	if m.eventType != "" && e.Type != m.eventType || m.model != "" && e.Model != m.model {
+		return -1
+	}
+	if m.words != nil {
+		return m.words.Index(e.Content)
+	}
+	if len(m.literals) == 0 {
+		return 0
+	}
+	first := -1
+	for _, re := range m.literals {
+		loc := re.FindStringIndex(e.Content)
+		if loc == nil {
+			return -1
+		}
+		if first < 0 || loc[0] < first {
+			first = loc[0]
+		}
+	}
+	return first
+}
+
+func (q scope) reportOptions(project string) (action.ReportOptions, error) {
+	o, err := q.options(project)
+	if err != nil {
+		return o, err
+	}
+	if !o.Until.IsZero() && !o.From.Before(o.Until) {
+		return o, errors.New("use increasing dates")
+	}
+	o.Source = q.Source
+	return o, nil
 }
 
 func (q scope) walk(db store.Store, project string, visit func(action.Event) error) error {
-	return (searchQuery{browse: browse{scope: q}}).walk(db, project, visit)
+	return (browse{scope: q}).walk(db, project, queryMatcher{}, false, visit)
 }
 
-func (q searchQuery) walkMatcher(db store.Store, project string, terms []string, matcher queryMatcher, context bool, visit func(action.Event) error) error {
-	o, err := q.options(project)
+func (q browse) walk(db store.Store, project string, matcher queryMatcher, context bool, visit func(action.Event) error) error {
+	o, err := q.reportOptions(project)
 	if err != nil {
 		return err
 	}
-	if !o.Until.IsZero() && !o.From.Before(o.Until) {
-		return errors.New("use increasing dates")
-	}
 	emit := func(e action.Event) error {
-		if q.Source != "" && e.Source != q.Source {
+		if q.Source != "" && e.Source != q.Source || q.Session != "" && e.Session != q.Session {
 			return nil
 		}
 		return visit(e)
@@ -123,10 +159,10 @@ func (q searchQuery) walkMatcher(db store.Store, project string, terms []string,
 	switch {
 	case q.Source != "" && q.Session != "":
 		err = db.ScanSession(project, q.Source, q.Session, o.From, o.Until, visit)
-	case matcher.useW:
-		err = db.ScanWords(project, o.From, o.Until, matcher.words, context, emit)
+	case matcher.words != nil:
+		err = db.ScanWords(project, o.From, o.Until, *matcher.words, context, emit)
 	default:
-		err = db.ScanTerms(project, o.From, o.Until, terms, context, emit)
+		err = db.ScanTerms(project, o.From, o.Until, matcher.terms, context, emit)
 	}
 	if errors.Is(err, store.ErrNoEvents) {
 		return nil
@@ -134,7 +170,7 @@ func (q searchQuery) walkMatcher(db store.Store, project string, terms []string,
 	return err
 }
 
-func (q textQuery) normalizedTerms() []string {
+func (q textQuery) literalTerms() []string {
 	if q.Text == "" && len(q.Terms) <= 1 {
 		return q.Terms
 	}
@@ -151,20 +187,6 @@ func (q textQuery) normalizedTerms() []string {
 		}
 	}
 	return out
-}
-
-func matchTerms(matchers []*regexp.Regexp, content string) int {
-	first := -1
-	for _, re := range matchers {
-		loc := re.FindStringIndex(content)
-		if loc == nil {
-			return -1
-		}
-		if first < 0 || loc[0] < first {
-			first = loc[0]
-		}
-	}
-	return first
 }
 
 var pageFull = errors.New("page full")
@@ -237,30 +259,22 @@ func previewAt(e action.Event, start int) action.Event {
 
 func (q searchQuery) messages(db store.Store, project string, turns []string) (results, error) {
 	out := results{Items: []action.Event{}}
-	n, err := q.size()
+	n, err := q.pageSize()
 	if err != nil {
 		return out, err
 	}
-	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
-		return out, errors.New("use role user or assistant")
-	}
-	terms, matcher, err := q.compile()
+	matcher, err := q.compile()
 	if err != nil {
 		return out, err
 	}
 	skip := q.Offset
-	err = q.walkMatcher(db, project, terms, matcher, false, func(e action.Event) error {
-		if e.Type == action.UsageOnly || q.Session != "" && q.Session != e.Session ||
-			q.Role != "" && e.Type != q.Role+"_message" || q.Model != "" && e.Model != q.Model ||
-			len(turns) > 0 && !slices.Contains(turns, e.Turn) {
+	err = q.walk(db, project, matcher, false, func(e action.Event) error {
+		if e.Type == action.UsageOnly || len(turns) > 0 && !slices.Contains(turns, e.Turn) {
 			return nil
 		}
-		start := 0
-		if matcher.active() {
-			start = matcher.index(e.Content)
-			if start < 0 {
-				return nil
-			}
+		start := matcher.index(&e)
+		if start < 0 {
+			return nil
 		}
 		for {
 			var rest string
@@ -322,22 +336,19 @@ func linkNextRequest(recent []*exchange, request *action.Event) {
 }
 
 func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
-	terms, matcher, err := q.compile()
+	matcher, err := q.compile()
 	if err != nil {
 		return nil, err
 	}
-	if !matcher.active() || q.Offset != 0 {
+	if matcher.words == nil && len(matcher.terms) == 0 || q.Offset != 0 {
 		return nil, errors.New("context requires text and does not support offset")
 	}
 	if q.Limit == 0 {
 		q.Limit = 6
 	}
-	limit, err := q.size()
+	limit, err := q.pageSize()
 	if err != nil {
 		return nil, err
-	}
-	if q.Role != "" && q.Role != "user" && q.Role != "assistant" {
-		return nil, errors.New("use role user or assistant")
 	}
 	// Keep only the current turn per session and the most recent matches.
 	type cursor struct {
@@ -350,8 +361,8 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 	sessions := make(map[[2]string]*cursor)
 	recent := make([]*exchange, 0, limit)
 	count := 0
-	err = q.walkMatcher(db, project, terms, matcher, true, func(e action.Event) error {
-		if e.Type == action.UsageOnly || q.Session != "" && e.Session != q.Session {
+	err = q.walk(db, project, matcher, true, func(e action.Event) error {
+		if e.Type == action.UsageOnly {
 			return nil
 		}
 		key := [2]string{e.Source, e.Session}
@@ -375,10 +386,7 @@ func (q searchQuery) exchanges(db store.Store, project string) (any, error) {
 				lastRequest: c.lastRequest,
 			}
 		}
-		start := -1
-		if (q.Role == "" || e.Type == q.Role+"_message") && (q.Model == "" || e.Model == q.Model) {
-			start = matcher.index(e.Content)
-		}
+		start := matcher.index(&e)
 		if start >= 0 {
 			e = previewAt(e, start)
 		} else {
@@ -447,14 +455,10 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			Estimated      *int64                  `json:"estimated_tokens"`
 			Models         map[string]*modelCounts `json:"models,omitempty"`
 		}
-		o, err := q.options(project)
+		o, err := q.reportOptions(project)
 		if err != nil {
 			return nil, err
 		}
-		if !o.Until.IsZero() && !o.From.Before(o.Until) {
-			return nil, errors.New("use increasing dates")
-		}
-		o.Source = q.Source
 		rep, err := action.AnalyzeStream(func(visit func(action.Event) error) error {
 			err := db.ScanEvents(project, time.Time{}, time.Time{}, visit)
 			if errors.Is(err, store.ErrNoEvents) {
@@ -505,24 +509,26 @@ func explore(s *mcp.Server, db store.Store, project string) {
 			Next  *int            `json:"next_offset,omitempty"`
 		}{Items: []store.Session{}}
 		seen := map[[2]string]int{}
-		err = (searchQuery{browse: q}).walk(db, project, func(e action.Event) error {
-			if q.Session != "" && q.Session != e.Session {
-				return nil
-			}
+		err = q.walk(db, project, queryMatcher{}, false, func(e action.Event) error {
 			id := [2]string{e.Source, e.Session}
 			i, ok := seen[id]
 			if !ok {
+				// After finding the next page, only counts on this page can change.
+				if out.Next != nil {
+					return nil
+				}
 				i = len(seen) - q.Offset
-				seen[id] = i
-				if i >= n && out.Next == nil {
+				if i == n {
 					next := q.Offset + n
 					out.Next = &next
+					return nil
 				}
-				if i >= 0 && i < n {
+				seen[id] = i
+				if i >= 0 {
 					out.Items = append(out.Items, store.Session{Project: project, Source: e.Source, ID: e.Session})
 				}
 			}
-			if i >= 0 && i < n {
+			if i >= 0 {
 				out.Items[i].Events++
 			}
 			return nil

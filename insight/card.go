@@ -32,6 +32,8 @@ const (
 
 	MaxCardsPerTopic     = 20
 	MaxActiveGlobalCards = 12
+	maxCitations         = 50
+	maxWatchQueries      = 8
 )
 
 func ValidRole(role string) bool {
@@ -399,8 +401,8 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 		return Card{}, err
 	}
 
-	if len(c.Watch) > 8 {
-		return Card{}, errors.New("watch supports at most 8 word-prefix queries")
+	if len(c.Watch) > maxWatchQueries {
+		return Card{}, fmt.Errorf("watch supports at most %d word-prefix queries", maxWatchQueries)
 	}
 	if len(c.Watch) > 0 {
 		cleanWatch := make([]string, 0, len(c.Watch))
@@ -419,63 +421,72 @@ func normalizeCard(defaultUser string, c Card, targetState string, now time.Time
 		c.Watch = cleanWatch
 	}
 
-	if len(c.Evidence) == 0 || len(c.Evidence) > 50 {
-		return Card{}, errors.New("supply 1-50 evidence references")
+	if len(c.Evidence) == 0 || len(c.Evidence) > maxCitations {
+		return Card{}, fmt.Errorf("supply 1-%d evidence references", maxCitations)
 	}
-	if len(c.Evidence)+len(c.Counterexamples) > 50 {
-		return Card{}, errors.New("use at most 50 total evidence and counterexample citations")
+	if len(c.Evidence)+len(c.Counterexamples) > maxCitations {
+		return Card{}, fmt.Errorf("use at most %d total evidence and counterexample citations", maxCitations)
 	}
-	dedup := make([]Evidence, 0, len(c.Evidence))
-	for _, ev := range c.Evidence {
-		ev.Project = CanonicalProject(ev.Project)
-		if strings.TrimSpace(ev.Proof) != "" {
-			if ev.Proof, err = cleanLine(ev.Proof, 512, "proof"); err != nil {
-				return Card{}, err
-			}
-		} else {
-			ev.Proof = ""
-		}
-		if !action.ValidID(ev.Project) || !action.ValidSource(ev.Source) || !action.ValidID(ev.Session) || !action.ValidID(ev.Turn) || !action.ValidID(ev.ID) {
-			return Card{}, errors.New("evidence requires valid project_id, source, session_id, turn_id and event_id")
-		}
-		if idx := slices.IndexFunc(dedup, func(prev Evidence) bool { return prev.sameCitation(ev) }); idx >= 0 {
-			if dedup[idx].Proof == "" && ev.Proof != "" {
-				dedup[idx].Proof = ev.Proof
-			}
-		} else {
-			dedup = append(dedup, ev)
-		}
+	if c.Evidence, err = normalizeCitations(c.Evidence); err != nil {
+		return Card{}, fmt.Errorf("evidence: %w", err)
 	}
-	c.Evidence = dedup
-
-	if len(c.Counterexamples) > 0 {
-		dedupCounter := make([]Evidence, 0, len(c.Counterexamples))
-		for _, ce := range c.Counterexamples {
-			ce.Project = CanonicalProject(ce.Project)
-			if strings.TrimSpace(ce.Proof) != "" {
-				if ce.Proof, err = cleanLine(ce.Proof, 512, "proof"); err != nil {
-					return Card{}, err
-				}
-			} else {
-				ce.Proof = ""
-			}
-			if !action.ValidID(ce.Project) || !action.ValidSource(ce.Source) || !action.ValidID(ce.Session) || !action.ValidID(ce.Turn) || !action.ValidID(ce.ID) {
-				return Card{}, errors.New("counterexamples require valid project_id, source, session_id, turn_id and event_id")
-			}
-			if slices.ContainsFunc(c.Evidence, func(ev Evidence) bool { return ev.sameCitation(ce) }) {
-				return Card{}, errors.New("evidence and counterexamples must not cite the same message")
-			}
-			if idx := slices.IndexFunc(dedupCounter, func(prev Evidence) bool { return prev.sameCitation(ce) }); idx >= 0 {
-				if dedupCounter[idx].Proof == "" && ce.Proof != "" {
-					dedupCounter[idx].Proof = ce.Proof
-				}
-			} else {
-				dedupCounter = append(dedupCounter, ce)
-			}
-		}
-		c.Counterexamples = dedupCounter
-	} else {
-		c.Counterexamples = nil
+	if c.Counterexamples, err = normalizeCitations(c.Counterexamples); err != nil {
+		return Card{}, fmt.Errorf("counterexamples: %w", err)
+	}
+	if err := c.validateReferences(); err != nil {
+		return Card{}, err
 	}
 	return c, nil
+}
+
+func normalizeCitations(refs []Evidence) ([]Evidence, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]Evidence, 0, len(refs))
+	for _, ref := range refs {
+		ref.Project = CanonicalProject(ref.Project)
+		if !action.ValidID(ref.Project) || !action.ValidSource(ref.Source) || !action.ValidID(ref.Session) || !action.ValidID(ref.Turn) || !action.ValidID(ref.ID) {
+			return nil, errors.New("expected valid project_id, source, session_id, turn_id and event_id")
+		}
+		if strings.TrimSpace(ref.Proof) == "" {
+			ref.Proof = ""
+		} else {
+			proof, err := cleanLine(ref.Proof, 512, "proof")
+			if err != nil {
+				return nil, err
+			}
+			ref.Proof = proof
+		}
+		out = appendCitation(out, ref)
+	}
+	return out, nil
+}
+
+// Proof annotates a citation; it is not part of the message identity.
+func appendCitation(refs []Evidence, ref Evidence) []Evidence {
+	for i := range refs {
+		if refs[i].sameCitation(ref) {
+			if refs[i].Proof == "" {
+				refs[i].Proof = ref.Proof
+			}
+			return refs
+		}
+	}
+	return append(refs, ref)
+}
+
+func (c *Card) validateReferences() error {
+	if len(c.Watch) > maxWatchQueries {
+		return fmt.Errorf("watch queries exceed %d items", maxWatchQueries)
+	}
+	if len(c.Evidence)+len(c.Counterexamples) > maxCitations {
+		return fmt.Errorf("evidence and counterexamples exceed %d references", maxCitations)
+	}
+	for _, ce := range c.Counterexamples {
+		if slices.ContainsFunc(c.Evidence, ce.sameCitation) {
+			return errors.New("evidence and counterexamples must not cite the same message")
+		}
+	}
+	return nil
 }

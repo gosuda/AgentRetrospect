@@ -1,6 +1,7 @@
 package insight_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,6 +138,94 @@ func TestVaultLifecycleSyncAndMechanize(t *testing.T) {
 	syncAfter, err := v.Sync(insight.SyncOptions{Users: []string{"gosunuts"}, Scopes: []string{insight.ScopeGlobal}, Targets: []string{ruleTarget}})
 	if err != nil || syncAfter.ActiveRules != 0 || syncAfter.MechanizedExcluded != 1 || syncAfter.Targets[0].Action != "removed" {
 		t.Fatal(syncAfter, err)
+	}
+}
+
+func budgetCard(id string) insight.Card {
+	return insight.Card{
+		Scope: insight.ScopeGlobal, Topic: "storage", ID: id,
+		Title: "Keep writes atomic", Impact: "reliability",
+		Rule: "Commit the batch as one unit.", Rejected: "Publishing partial results.",
+		Trigger: "Updating multiple rows.", Verify: "Interrupt the write and inspect the old snapshot.",
+		Evidence: []insight.Evidence{{Project: "app", Source: "codex", Session: "s", Turn: "t", ID: "original"}},
+	}
+}
+
+func TestStageChecksCombinedReferencesBeforeWriting(t *testing.T) {
+	v, err := insight.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := budgetCard("batch")
+	live.Watch = []string{"commit"}
+	if _, err := v.Upsert("alice", []insight.Card{live}, insight.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	conflict := budgetCard("batch")
+	conflict.Evidence[0].ID = "new"
+	conflict.Counterexamples = live.Evidence
+	tooMany := budgetCard("batch")
+	tooMany.Evidence = nil
+	for i := range 50 {
+		ref := live.Evidence[0]
+		ref.ID = fmt.Sprint(i)
+		tooMany.Evidence = append(tooMany.Evidence, ref)
+	}
+	watch := budgetCard("batch")
+	watch.Watch = []string{"one", "two", "three", "four", "five", "six", "seven", "eight"}
+	for _, c := range []insight.Card{conflict, tooMany, watch} {
+		if _, err := v.Upsert("alice", []insight.Card{budgetCard("other"), c}, insight.UpsertOptions{Stage: true}); err == nil {
+			t.Fatal("accepted an invalid union with the live rule")
+		}
+	}
+	if staged, err := v.List(insight.ListFilter{Users: []string{"alice"}, Staged: true}); err != nil || len(staged) != 0 {
+		t.Fatalf("invalid batch left staged cards: %+v %v", staged, err)
+	}
+	withProof := budgetCard("batch")
+	const proof = "run `go test` with \"app\""
+	withProof.Evidence[0].Proof = proof
+	if _, err := v.Upsert("alice", []insight.Card{withProof}, insight.UpsertOptions{Stage: true}); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := v.List(insight.ListFilter{Users: []string{"alice"}, Staged: true})
+	if err != nil || len(staged) != 1 || len(staged[0].Evidence) != 1 || staged[0].Evidence[0].Proof != proof {
+		t.Fatalf("lost proof or duplicated citation: %+v %v", staged, err)
+	}
+}
+
+func TestGlobalBudgetCountsFinalActiveRules(t *testing.T) {
+	v, err := insight.Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cards []insight.Card
+	for i := range insight.MaxActiveGlobalCards {
+		cards = append(cards, budgetCard(fmt.Sprintf("rule-%d", i)))
+	}
+	if _, err := v.Upsert("alice", cards, insight.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement := budgetCard("replacement")
+	replacement.Topic = "batch"
+	retired := cards[0]
+	retired.State, retired.EnforcedBy = insight.StateMechanized, "TestAtomicBatch"
+	if _, err := v.Upsert("alice", []insight.Card{replacement, replacement, retired}, insight.UpsertOptions{}); err != nil {
+		t.Fatalf("replacement within budget: %v", err)
+	}
+	local := budgetCard("local")
+	local.Scope = insight.ScopeProject
+	if _, err := v.Upsert("alice", []insight.Card{local}, insight.UpsertOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	opts := insight.PromoteOptions{FromUser: "alice", FromRef: "project:storage#local", ToDest: "global:storage#rule-0"}
+	if _, err := v.Promote(opts); err == nil {
+		t.Fatal("promotion reactivated a mechanized destination above the global budget")
+	}
+	if cards, err := v.List(insight.ListFilter{Users: []string{"alice"}, Scopes: []string{insight.ScopeProject}}); err != nil || len(cards) != 1 || cards[0].ID != "local" {
+		t.Fatalf("refused promotion lost its source: %+v %v", cards, err)
+	}
+	if cards, err := v.List(insight.ListFilter{Users: []string{"alice"}, Scopes: []string{insight.ScopeGlobal}, States: []string{insight.StateActive}}); err != nil || len(cards) != insight.MaxActiveGlobalCards {
+		t.Fatalf("unexpected final active set: %+v %v", cards, err)
 	}
 }
 

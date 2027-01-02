@@ -44,16 +44,7 @@ func saveEnrollment(path string, e enrollment) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".enrollment-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return writePrivateFile(path, data)
 }
 
 func automationCommand(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) error {
@@ -194,7 +185,7 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 	e.Vault = filepath.Join(host, ".agents", "insights")
 	reader := bufio.NewScanner(in)
 	if len(e.Sources) == 0 {
-		fmt.Fprint(diag, "Sources to collect (comma-separated: codex,claude,agy,omp,cursor,webjjonku): ")
+		fmt.Fprintf(diag, "Sources to collect (comma-separated: %s): ", strings.Join(localSources, ","))
 		if !reader.Scan() {
 			return errors.New("source selection required")
 		}
@@ -204,9 +195,7 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 		return errors.New("choose at least one source")
 	}
 	for _, s := range e.Sources {
-		switch s {
-		case "codex", "claude", "agy", "omp", "cursor", "webjjonku":
-		default:
+		if !slices.Contains(localSources, s) {
 			return fmt.Errorf("unsupported source %q", s)
 		}
 	}
@@ -231,12 +220,12 @@ func joinGosuda(ctx context.Context, db store.Store, path string, args []string,
 	if err := os.Remove(filepath.Join(home, "joined_scan.json")); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	status, err := db.Status()
+	enabled, err := db.EnabledSources()
 	if err != nil {
 		return err
 	}
 	for _, s := range e.Sources {
-		if !slices.Contains(status.Enabled, s) && !slices.Contains(e.EnabledByJoin, s) {
+		if !slices.Contains(enabled, s) && !slices.Contains(e.EnabledByJoin, s) {
 			e.EnabledByJoin = append(e.EnabledByJoin, s)
 		}
 	}

@@ -133,13 +133,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	case "import", "watch", "collect":
 		return collect(ctx, db, command, args, in, out, diagnostics)
 	case "mcp", "report", "context", "show", "delete":
-		return projectCommand(ctx, db, command, args, in, out, diagnostics)
+		return projectCommand(ctx, db, command, args, out, diagnostics)
 	default:
 		return errors.New("unknown command; see retrospect help")
 	}
 }
 
-func projectCommand(ctx context.Context, db store.Store, command string, args []string, _ io.Reader, out, diagnostics io.Writer) error {
+func projectCommand(ctx context.Context, db store.Store, command string, args []string, out, diagnostics io.Writer) error {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	var opts action.ReportOptions
@@ -200,14 +200,12 @@ func projectCommand(ctx context.Context, db store.Store, command string, args []
 			return err
 		}
 		return json.NewEncoder(out).Encode(packet)
-	case "delete":
+	case "delete", "show":
 		if !action.ValidSource(source) || !action.ValidID(session) {
 			return errors.New("supply --source and --session")
 		}
-		return db.Delete(opts.Project, source, session)
-	case "show":
-		if !action.ValidSource(source) || !action.ValidID(session) {
-			return errors.New("supply --source and --session")
+		if command == "delete" {
+			return db.Delete(opts.Project, source, session)
 		}
 		rows, err := db.SessionEvents(opts.Project, source, session, turn)
 		if err != nil {

@@ -78,6 +78,25 @@ func TestUsageByTurnWithIncrementalEvents(t *testing.T) {
 	}
 }
 
+func TestOverlappingWindowsResolveBlankUsageOnce(t *testing.T) {
+	before := message(-1, "codex", "s", "t", UsageOnly, "")
+	before.Usage = &Usage{Kind: "estimated", Tokens: 3}
+	reply := message(0, "codex", "s", "t", Assistant, "done")
+	reply.Model = "model"
+	reply.Usage = &Usage{Kind: "estimated", Tokens: 7}
+	r := analyze(t, []Event{before, reply}, ReportOptions{
+		Project: "app", From: day, CompareFrom: day.Add(-time.Hour), CompareUntil: day.Add(time.Hour),
+	})
+	for _, w := range []*window{&r.Current, r.Comparison} {
+		for _, models := range []map[string]ModelSummary{w.Models, w.Sources["codex"].Models} {
+			m := models["model"]
+			if len(models) != 1 || m.Turns != 1 || m.UsageRecords != 2 || m.Estimated == nil || *m.Estimated != (Tokens{Tokens: 10, Turns: 1}) {
+				t.Fatalf("misattributed usage: %+v", models)
+			}
+		}
+	}
+}
+
 func TestReportsOmitTranscriptsAndPreviewBoundsText(t *testing.T) {
 	text := "[link](javascript:danger)\n<img src=x>\n# header\x1b" + strings.Repeat("한", 200)
 	e := message(0, "<source>", "s\n# heading", "`turn`", User, text)

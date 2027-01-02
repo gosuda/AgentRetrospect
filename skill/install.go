@@ -41,19 +41,16 @@ var renameInRoot = func(root *os.Root, oldName, newName string) error {
 	return root.Rename(oldName, newName)
 }
 
-func defaultCatalog() []bundledSkill {
-	return []bundledSkill{
-		{name: "agent-retrospect", text: normalizeLF(rawRetrospectSkill)},
-		{name: "agent-retrospect-career", text: normalizeLF(rawCareerSkill)},
-		{name: "agent-retrospect-pr", text: normalizeLF(assessment)},
-	}
+var catalog = []bundledSkill{
+	{name: "agent-retrospect", text: rawRetrospectSkill},
+	{name: "agent-retrospect-career", text: rawCareerSkill},
+	{name: "agent-retrospect-pr", text: assessment},
 }
 
 // Names returns the bundled skill directory names in installation order.
 func Names() []string {
-	items := defaultCatalog()
-	names := make([]string, len(items))
-	for i, item := range items {
+	names := make([]string, len(catalog))
+	for i, item := range catalog {
 		names[i] = item.name
 	}
 	return names
@@ -61,9 +58,9 @@ func Names() []string {
 
 // Bundled returns the LF-normalized embedded SKILL.md contents for name.
 func Bundled(name string) (string, bool) {
-	for _, item := range defaultCatalog() {
+	for _, item := range catalog {
 		if item.name == name {
-			return item.text, true
+			return normalizeLF(item.text), true
 		}
 	}
 	return "", false
@@ -72,7 +69,7 @@ func Bundled(name string) (string, bool) {
 // Install writes or updates selected bundled skills ("all" or a skill name)
 // inside dir without overwriting unconfirmed local edits.
 func Install(dir, selection string, in io.Reader, out io.Writer) error {
-	return installCatalog(defaultCatalog(), dir, selection, in, out)
+	return installCatalog(catalog, dir, selection, in, out)
 }
 
 func installCatalog(catalog []bundledSkill, dir, selection string, in io.Reader, out io.Writer) error {
@@ -86,13 +83,12 @@ func installCatalog(catalog []bundledSkill, dir, selection string, in io.Reader,
 	if err != nil {
 		return err
 	}
-	interactive := canPrompt(in)
 	var reader *bufio.Reader
-	if interactive {
+	if canPrompt(in) {
 		reader = bufio.NewReader(in)
 	}
 	for _, item := range selected {
-		if err := installOne(dir, item, interactive, reader, out); err != nil {
+		if err := installOne(dir, item, reader, out); err != nil {
 			return err
 		}
 	}
@@ -103,9 +99,9 @@ func selectSkills(catalog []bundledSkill, selection string) ([]bundledSkill, err
 	if selection == "" || selection == "all" {
 		return catalog, nil
 	}
-	for _, item := range catalog {
+	for i, item := range catalog {
 		if item.name == selection {
-			return []bundledSkill{item}, nil
+			return catalog[i : i+1], nil
 		}
 	}
 	return nil, fmt.Errorf("unknown skill %q; use agent-retrospect, agent-retrospect-career, agent-retrospect-pr or all", selection)
@@ -124,7 +120,7 @@ func canPrompt(in io.Reader) bool {
 	return true
 }
 
-func installOne(baseDir string, item bundledSkill, interactive bool, reader *bufio.Reader, out io.Writer) error {
+func installOne(baseDir string, item bundledSkill, reader *bufio.Reader, out io.Writer) error {
 	targetDir := filepath.Join(baseDir, item.name)
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return err
@@ -135,13 +131,13 @@ func installOne(baseDir string, item bundledSkill, interactive bool, reader *buf
 	}
 	defer root.Close()
 
-	bundledBytes := []byte(item.text)
-	bundledSum := digestLF(bundledBytes)
+	bundled := normalizeLF(item.text)
+	bundledSum := sha256Hex(bundled)
 	bundledBase := formatBaseline(bundledSum)
 
 	info, err := root.Lstat(skillFile)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := writeAtomic(root, skillFile, bundledBytes, 0644, nil); err != nil {
+		if err := writeAtomic(root, skillFile, []byte(bundled), 0644, nil); err != nil {
 			return err
 		}
 		return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
@@ -163,9 +159,35 @@ func installOne(baseDir string, item bundledSkill, interactive bool, reader *buf
 	}
 	currentText := normalizeLF(string(raw))
 	currentSum := sha256Hex(currentText)
-	baseSum, baseRaw, baseValid, err := readBaseline(root, item.name)
+	baseSum, baseRaw, err := readBaseline(root, item.name)
 	if err != nil {
 		return err
+	}
+	if currentSum == bundledSum {
+		if bytes.Equal(baseRaw, bundledBase) {
+			return nil
+		}
+		return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
+	}
+	if currentSum != baseSum {
+		if err := writeDiff(out, item.name, currentText, bundled); err != nil {
+			return err
+		}
+		if reader == nil {
+			_, err := fmt.Fprintf(out, "Kept locally edited %s/%s (noninteractive).\n", item.name, skillFile)
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "Replace locally edited %s/%s? [yes/no] ", item.name, skillFile); err != nil {
+			return err
+		}
+		answer, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+		if !strings.EqualFold(strings.TrimSpace(answer), "yes") {
+			_, err := fmt.Fprintf(out, "Kept locally edited %s/%s.\n", item.name, skillFile)
+			return err
+		}
 	}
 
 	unchangedOnDisk := func() error {
@@ -186,64 +208,35 @@ func installOne(baseDir string, item bundledSkill, interactive bool, reader *buf
 		return nil
 	}
 
-	switch {
-	case currentSum == bundledSum && baseValid && baseSum == bundledSum && bytes.Equal(baseRaw, bundledBase):
-		return nil
-	case currentSum == bundledSum:
-		return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
-	case baseValid && baseSum == currentSum:
-		if err := writeAtomic(root, skillFile, bundledBytes, perm, unchangedOnDisk); err != nil {
-			return err
-		}
-		return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
-	default:
-		if err := writeDiff(out, item.name, currentText, item.text); err != nil {
-			return err
-		}
-		if !interactive {
-			_, err := fmt.Fprintf(out, "Kept locally edited %s/%s (noninteractive).\n", item.name, skillFile)
-			return err
-		}
-		if _, err := fmt.Fprintf(out, "Replace locally edited %s/%s? [yes/no] ", item.name, skillFile); err != nil {
-			return err
-		}
-		answer, readErr := reader.ReadString('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
-		}
-		if !strings.EqualFold(strings.TrimSpace(answer), "yes") {
-			_, err := fmt.Fprintf(out, "Kept locally edited %s/%s.\n", item.name, skillFile)
-			return err
-		}
-		if err := writeAtomic(root, skillFile, bundledBytes, perm, unchangedOnDisk); err != nil {
-			return err
-		}
-		return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
+	if err := writeAtomic(root, skillFile, []byte(bundled), perm, unchangedOnDisk); err != nil {
+		return err
 	}
+	return writeAtomic(root, baselineFile, bundledBase, 0644, nil)
 }
 
-func readBaseline(root *os.Root, skillName string) (sum string, raw []byte, valid bool, err error) {
+// Missing and malformed baselines have no digest and cannot authorize an upgrade.
+func readBaseline(root *os.Root, skillName string) (sum string, raw []byte, err error) {
 	info, err := root.Lstat(baselineFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil, false, nil
+		return "", nil, nil
 	}
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return "", nil, false, fmt.Errorf("%s/%s must be a regular file", skillName, baselineFile)
+		return "", nil, fmt.Errorf("%s/%s must be a regular file", skillName, baselineFile)
 	}
 	data, err := root.ReadFile(baselineFile)
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var rec baselineRecord
 	if dec.Decode(&rec) != nil || dec.Decode(new(any)) != io.EOF || !validHexSHA256(rec.SHA256) {
-		return "", data, false, nil
+		return "", data, nil
 	}
-	return rec.SHA256, data, true, nil
+	return rec.SHA256, data, nil
 }
 
 func validHexSHA256(s string) bool {
@@ -265,10 +258,6 @@ func formatBaseline(sum string) []byte {
 
 func normalizeLF(s string) string {
 	return strings.ReplaceAll(s, "\r\n", "\n")
-}
-
-func digestLF(data []byte) string {
-	return sha256Hex(normalizeLF(string(data)))
 }
 
 func sha256Hex(s string) string {
@@ -342,21 +331,15 @@ func diffLines(oldText, newText string) []diffOp {
 	}
 	aMid := a[prefix : len(a)-suffix]
 	bMid := b[prefix : len(b)-suffix]
-	if (len(aMid)+1)*(len(bMid)+1) <= 250_000 {
-		cols := len(bMid) + 1
+	cols := len(bMid) + 1
+	if len(aMid)+1 <= 250_000/cols {
 		dp := make([]int32, (len(aMid)+1)*cols)
 		for i := len(aMid) - 1; i >= 0; i-- {
 			for j := len(bMid) - 1; j >= 0; j-- {
 				if aMid[i] == bMid[j] {
 					dp[i*cols+j] = dp[(i+1)*cols+j+1] + 1
 				} else {
-					down := dp[(i+1)*cols+j]
-					right := dp[i*cols+j+1]
-					if down >= right {
-						dp[i*cols+j] = down
-					} else {
-						dp[i*cols+j] = right
-					}
+					dp[i*cols+j] = max(dp[(i+1)*cols+j], dp[i*cols+j+1])
 				}
 			}
 		}

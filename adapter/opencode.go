@@ -48,10 +48,9 @@ type openCodeMessage struct {
 }
 
 type openCodePart struct {
-	Type, Text         string
-	Synthetic, Ignored bool
-	Time               struct{ Start, End *int64 }
-	Tokens             openCodeTokens
+	textBlock
+	Time   struct{ Start, End *int64 }
+	Tokens openCodeTokens
 }
 
 // OpenCode accepts one complete `opencode export` or `opencode session export`
@@ -97,12 +96,21 @@ func decodeOpenCode(r io.Reader, emit func(action.Event) error, d *Diagnostics) 
 		if flat {
 			m, parts, role = &row.openCodeMessage, row.Content, row.Type
 		}
-		d.record(role != "user" && role != "assistant" && role != "system" && role != "tool")
-		if role != "user" && role != "assistant" {
+		d.record(false)
+		switch role {
+		case "user", "assistant":
+		case "system", "tool", "synthetic":
+			continue
+		default:
+			d.Unknown++
 			continue
 		}
 		if m.ID == "" || m.Time.Created == nil || (m.SessionID != "" && m.SessionID != data.Info.ID) {
 			return fmt.Errorf("invalid OpenCode message identity or timestamp at message %d", index+1)
+		}
+		if flat && m.Role != "" && m.Role != role {
+			d.Unknown++
+			continue
 		}
 		// Forking rekeys copied messages but preserves their creation times.
 		if start := data.Info.Time.Created; start != nil && *m.Time.Created < *start {
@@ -115,11 +123,8 @@ func decodeOpenCode(r io.Reader, emit func(action.Event) error, d *Diagnostics) 
 		}
 		if role == "user" {
 			e.Type, e.Turn = action.User, m.ID
-			if flat {
-				e.Content = row.Text
-			}
 		} else {
-			if string(m.Summary) == "true" {
+			if string(m.Summary) == "true" || (m.Time.Completed == nil && m.Finish == "") {
 				continue
 			}
 			e.Type, e.Usage = action.Assistant, m.Tokens.usage()
@@ -135,30 +140,24 @@ func decodeOpenCode(r io.Reader, emit func(action.Event) error, d *Diagnostics) 
 			e.Turn = m.ID
 		}
 		var text strings.Builder
+		hasTextPart := false
 		for i := range parts {
 			part := &parts[i]
 			if part.Type == "step-finish" && e.Type == action.Assistant && e.Usage == nil {
 				e.Usage = part.Tokens.usage()
 			}
-			if part.Type != "text" || part.Synthetic || part.Ignored || part.Text == "" {
-				continue
+			if part.Type == "text" {
+				hasTextPart = true
+				appendText(&text, part.visibleText())
 			}
-			if text.Len() > 0 {
-				text.WriteByte('\n')
-			}
-			text.WriteString(part.Text)
 		}
-		if e.Type == action.Assistant && m.Time.Completed == nil && m.Finish == "" {
+		e.Content = text.String()
+		// Never fall back to unfiltered text when typed text was hidden.
+		if flat && e.Type == action.User && !hasTextPart {
+			e.Content = row.Text
+		}
+		if !messageOrUsage(&e) {
 			continue
-		}
-		if text.Len() != 0 {
-			e.Content = text.String()
-		}
-		if strings.TrimSpace(e.Content) == "" {
-			if e.Usage == nil {
-				continue
-			}
-			e.Type, e.Content = action.UsageOnly, ""
 		}
 		if e.Type == action.User {
 			turn = e.ID

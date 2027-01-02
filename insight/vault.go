@@ -282,23 +282,24 @@ func unionStrings(base, extra []string) []string {
 }
 
 func unionEvidence(base, extra []Evidence) []Evidence {
+	if len(base)+len(extra) == 0 {
+		return nil
+	}
 	out := make([]Evidence, 0, len(base)+len(extra))
-	add := func(ev Evidence) {
-		if idx := slices.IndexFunc(out, func(p Evidence) bool { return p.sameCitation(ev) }); idx >= 0 {
-			if out[idx].Proof == "" && ev.Proof != "" {
-				out[idx].Proof = ev.Proof
-			}
-			return
+	for _, refs := range [][]Evidence{base, extra} {
+		for _, ref := range refs {
+			out = appendCitation(out, ref)
 		}
-		out = append(out, ev)
-	}
-	for _, ev := range base {
-		add(ev)
-	}
-	for _, ev := range extra {
-		add(ev)
 	}
 	return out
+}
+
+// Staging and updating must validate the combined references, not just the input.
+func (c *Card) inheritReferences(base Card) error {
+	c.Evidence = unionEvidence(base.Evidence, c.Evidence)
+	c.Counterexamples = unionEvidence(base.Counterexamples, c.Counterexamples)
+	c.Watch = unionStrings(base.Watch, c.Watch)
+	return c.validateReferences()
 }
 
 func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, string, error) {
@@ -315,22 +316,8 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		cards[idx] = incoming
 		return cards, "updated", nil
 	}
-	mergedEv := unionEvidence(cur.Evidence, incoming.Evidence)
-	mergedCounter := unionEvidence(cur.Counterexamples, incoming.Counterexamples)
-	if len(mergedCounter) == 0 {
-		mergedCounter = nil
-	}
-	if len(mergedEv)+len(mergedCounter) > 50 {
-		return nil, "", errors.New("merged evidence and counterexamples exceed 50 references")
-	}
-	for _, ce := range mergedCounter {
-		if slices.ContainsFunc(mergedEv, func(ev Evidence) bool { return ev.sameCitation(ce) }) {
-			return nil, "", errors.New("evidence and counterexamples must not cite the same message")
-		}
-	}
-	mergedWatch := unionStrings(cur.Watch, incoming.Watch)
-	if len(mergedWatch) > 8 {
-		return nil, "", errors.New("merged watch queries exceed 8 items")
+	if err := incoming.inheritReferences(cur); err != nil {
+		return nil, "", err
 	}
 
 	ruleSame := cur.Title == incoming.Title &&
@@ -341,28 +328,44 @@ func mergeCardInto(cards []Card, incoming Card, nowRFC3339 string) ([]Card, stri
 		cur.Verify == incoming.Verify &&
 		cur.State == incoming.State &&
 		cur.EnforcedBy == incoming.EnforcedBy
-	evSame := slices.Equal(cur.Evidence, mergedEv)
-	counterSame := slices.Equal(cur.Counterexamples, mergedCounter)
-	watchSame := slices.Equal(cur.Watch, mergedWatch)
-
-	if ruleSame && evSame && counterSame && watchSame {
-		return cards, "unchanged", nil
-	}
-	updated := incoming
-	updated.Evidence = mergedEv
-	updated.Counterexamples = mergedCounter
-	updated.Watch = mergedWatch
 	if ruleSame {
-		// Preserve original AppliedAt so post-rule recurrence window remains honest.
-		updated.AppliedAt = cur.AppliedAt
-		cards[idx] = updated
+		if slices.Equal(cur.Evidence, incoming.Evidence) && slices.Equal(cur.Counterexamples, incoming.Counterexamples) && slices.Equal(cur.Watch, incoming.Watch) {
+			return cards, "unchanged", nil
+		}
+		// Evidence alone must not restart the post-rule recurrence window.
+		incoming.AppliedAt = cur.AppliedAt
+		cards[idx] = incoming
 		return cards, "merged_evidence", nil
 	}
 	if incoming.AppliedAt == cur.AppliedAt {
-		updated.AppliedAt = nowRFC3339
+		incoming.AppliedAt = nowRFC3339
 	}
-	cards[idx] = updated
+	cards[idx] = incoming
 	return cards, "updated", nil
+}
+
+func activeJudgments(cards []Card) int {
+	n := 0
+	for i := range cards {
+		if cards[i].State == StateActive && cards[i].validateJudgment() == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func (v Vault) checkGlobalBudget(user string, delta int) error {
+	if delta <= 0 {
+		return nil
+	}
+	current, err := v.List(ListFilter{Users: []string{user}, Scopes: []string{ScopeGlobal}, States: []string{StateActive}})
+	if err != nil {
+		return err
+	}
+	if total := len(current) + delta; total > MaxActiveGlobalCards {
+		return fmt.Errorf("user %q would have %d active global rules (max %d); mechanize or merge existing global rules first", user, total, MaxActiveGlobalCards)
+	}
+	return nil
 }
 
 func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (UpsertResult, error) {
@@ -380,63 +383,19 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 		targetState = StateCandidate
 	}
 
-	normalized := make([]Card, len(input))
+	type topicKey struct{ user, scope, topic string }
+	var order []topicKey
+	grouped := map[topicKey][]Card{}
 	for i, raw := range input {
 		c, err := normalizeCard(defaultUser, raw, targetState, now)
 		if err != nil {
 			return UpsertResult{}, fmt.Errorf("card %d: %w", i+1, err)
 		}
-		normalized[i] = c
-	}
-
-	type topicKey struct{ user, scope, topic string }
-	var order []topicKey
-	grouped := map[topicKey][]Card{}
-	for _, c := range normalized {
 		k := topicKey{c.User, c.Scope, c.Topic}
 		if _, ok := grouped[k]; !ok {
 			order = append(order, k)
 		}
 		grouped[k] = append(grouped[k], c)
-	}
-
-	if !opts.Stage {
-		globalAdditions := map[string]int{}
-		for _, k := range order {
-			if k.scope != ScopeGlobal {
-				continue
-			}
-			livePath, err := v.topicPath(k.user, k.scope, k.topic, false)
-			if err != nil {
-				return UpsertResult{}, err
-			}
-			existing, err := readTopicFile(livePath, k.user, k.scope, k.topic)
-			if err != nil {
-				return UpsertResult{}, err
-			}
-			for _, inc := range grouped[k] {
-				if inc.State != StateActive {
-					continue
-				}
-				idx := findCard(existing, inc.ID)
-				if idx < 0 || existing[idx].State != StateActive || existing[idx].validateJudgment() != nil {
-					globalAdditions[k.user]++
-				}
-			}
-		}
-		for u, added := range globalAdditions {
-			if added == 0 {
-				continue
-			}
-			curGlobal, err := v.List(ListFilter{Users: []string{u}, Scopes: []string{ScopeGlobal}, States: []string{StateActive}})
-			if err != nil {
-				return UpsertResult{}, err
-			}
-			if len(curGlobal)+added > MaxActiveGlobalCards {
-				return UpsertResult{}, fmt.Errorf("user %q would have %d active global rules (max %d); mechanize or merge existing global rules first",
-					u, len(curGlobal)+added, MaxActiveGlobalCards)
-			}
-		}
 	}
 
 	type pendingWrite struct {
@@ -447,39 +406,40 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 		removeClean bool
 	}
 	var writes []pendingWrite
-	changes := make([]CardChange, 0, len(normalized))
+	changes := make([]CardChange, 0, len(input))
+	globalDelta := map[string]int{}
 
 	for _, k := range order {
 		targetPath, err := v.topicPath(k.user, k.scope, k.topic, opts.Stage)
 		if err != nil {
 			return UpsertResult{}, err
 		}
-		existing, err := readTopicFile(targetPath, k.user, k.scope, k.topic)
-		if err != nil {
-			return UpsertResult{}, err
-		}
-		livePath, err := v.topicPath(k.user, k.scope, k.topic, false)
+		cards, err := readTopicFile(targetPath, k.user, k.scope, k.topic)
 		if err != nil {
 			return UpsertResult{}, err
 		}
 		var liveCards []Card
 		if opts.Stage {
+			livePath, err := v.topicPath(k.user, k.scope, k.topic, false)
+			if err != nil {
+				return UpsertResult{}, err
+			}
 			liveCards, err = readTopicFile(livePath, k.user, k.scope, k.topic)
 			if err != nil {
 				return UpsertResult{}, err
 			}
+		} else if k.scope == ScopeGlobal {
+			globalDelta[k.user] -= activeJudgments(cards)
 		}
-
-		cards := slices.Clone(existing)
 		dirty := false
 		var committedIDs []string
 
 		for _, inc := range grouped[k] {
 			if opts.Stage {
 				if idx := findCard(liveCards, inc.ID); idx >= 0 && liveCards[idx].validateJudgment() == nil {
-					inc.Evidence = unionEvidence(liveCards[idx].Evidence, inc.Evidence)
-					inc.Counterexamples = unionEvidence(liveCards[idx].Counterexamples, inc.Counterexamples)
-					inc.Watch = unionStrings(liveCards[idx].Watch, inc.Watch)
+					if err := inc.inheritReferences(liveCards[idx]); err != nil {
+						return UpsertResult{}, fmt.Errorf("%s/%s#%s: %w", k.scope, k.topic, inc.ID, err)
+					}
 				}
 			}
 			var act string
@@ -493,19 +453,21 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 			if !opts.Stage {
 				committedIDs = append(committedIDs, inc.ID)
 			}
-			finalCard := cards[findCard(cards, inc.ID)]
 			changes = append(changes, CardChange{
 				User:   k.user,
 				Scope:  k.scope,
 				Topic:  k.topic,
 				ID:     inc.ID,
-				State:  finalCard.State,
+				State:  inc.State,
 				Action: act,
 				Path:   targetPath,
 				Staged: opts.Stage,
 			})
 		}
 
+		if !opts.Stage && k.scope == ScopeGlobal {
+			globalDelta[k.user] += activeJudgments(cards)
+		}
 		var pw pendingWrite
 		if dirty {
 			pw.path = targetPath
@@ -539,6 +501,12 @@ func (v Vault) Upsert(defaultUser string, input []Card, opts UpsertOptions) (Ups
 		}
 	}
 
+	// Count the final state of each topic, including repeated IDs and retirements.
+	for user, delta := range globalDelta {
+		if err := v.checkGlobalBudget(user, delta); err != nil {
+			return UpsertResult{}, err
+		}
+	}
 	if !opts.DryRun {
 		inited := map[string]bool{}
 		for _, k := range order {
@@ -614,15 +582,12 @@ func (v Vault) List(f ListFilter) ([]Card, error) {
 			if err != nil {
 				return nil, err
 			}
-			names := make([]string, 0, len(entries))
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
-					names = append(names, e.Name())
+			for _, entry := range entries {
+				name := entry.Name()
+				topic, ok := strings.CutSuffix(name, ".md")
+				if entry.IsDir() || !ok {
+					continue
 				}
-			}
-			slices.Sort(names)
-			for _, name := range names {
-				topic := strings.TrimSuffix(name, ".md")
 				if len(f.Topics) > 0 && !matchTopic(sc, topic, f.Topics) {
 					continue
 				}
@@ -702,7 +667,6 @@ func (v Vault) resolveUsers(requested []string) ([]string, error) {
 			users = append(users, e.Name())
 		}
 	}
-	slices.Sort(users)
 	return users, nil
 }
 
@@ -1233,7 +1197,7 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 	var dstCards []Card
 	sameFile := srcPath == dstPath
 	if sameFile {
-		dstCards = slices.Delete(slices.Clone(srcCards), idx, idx+1)
+		dstCards = slices.Delete(srcCards, idx, idx+1)
 	} else {
 		dstCards, err = readTopicFile(dstPath, toUser, toScope, toTopic)
 		if err != nil {
@@ -1241,20 +1205,21 @@ func (v Vault) Promote(opts PromoteOptions) (PromoteResult, error) {
 		}
 	}
 
-	if toScope == ScopeGlobal && moving.State == StateActive && findCard(dstCards, toID) < 0 && (fromUser != toUser || fromScope != ScopeGlobal) {
-		curGlobal, err := v.List(ListFilter{Users: []string{toUser}, Scopes: []string{ScopeGlobal}, States: []string{StateActive}})
-		if err != nil {
-			return PromoteResult{}, err
-		}
-		if len(curGlobal)+1 > MaxActiveGlobalCards {
-			return PromoteResult{}, fmt.Errorf("user %q already has %d active global rules (max %d); mechanize or merge one first",
-				toUser, len(curGlobal), MaxActiveGlobalCards)
+	var before int
+	if toScope == ScopeGlobal {
+		before = activeJudgments(dstCards)
+		if fromUser == toUser && fromScope == ScopeGlobal && moving.State == StateActive {
+			before++ // The source rule will be removed from this user's global budget.
 		}
 	}
-
 	dstCards, act, err := mergeCardInto(dstCards, moving, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return PromoteResult{}, err
+	}
+	if toScope == ScopeGlobal {
+		if err := v.checkGlobalBudget(toUser, activeJudgments(dstCards)-before); err != nil {
+			return PromoteResult{}, err
+		}
 	}
 	if !opts.DryRun {
 		if fromUser != toUser {

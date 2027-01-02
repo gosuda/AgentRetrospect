@@ -92,35 +92,36 @@ func decodeOMP(r io.Reader, emit func(action.Event) error, d *Diagnostics) error
 				e.Usage = &action.Usage{Kind: "measured", Tokens: *n}
 			}
 		}
-		if len(m.Content) > 0 && m.Content[0] == '"' {
-			if json.Unmarshal(m.Content, &e.Content) != nil {
-				return errors.New("invalid OMP message text")
-			}
+		var content messageContent
+		if content.decode(m.Content) != nil {
+			return errors.New("invalid OMP content blocks")
+		}
+		if content.plain != nil {
+			e.Content = *content.plain
 		} else {
-			var blocks []struct{ Type, Text string }
-			if json.Unmarshal(m.Content, &blocks) != nil {
-				return errors.New("invalid OMP content blocks")
-			}
 			var text strings.Builder
-			for _, block := range blocks {
-				if block.Type != "text" {
-					continue
-				}
-				if text.Len() > 0 {
-					text.WriteByte('\n')
-				}
-				text.WriteString(block.Text)
+			for i := range content.blocks {
+				appendText(&text, content.blocks[i].visibleText())
 			}
 			e.Content = text.String()
 		}
-		if strings.TrimSpace(e.Content) == "" {
-			if e.Usage == nil {
-				continue
-			}
-			e.Type, e.Content = action.UsageOnly, ""
+		if !messageOrUsage(&e) {
+			continue
 		}
 		if err := emit(e); err != nil {
 			return err
 		}
 	}
+}
+
+// Preserve measured usage even when the assistant only called tools.
+func messageOrUsage(e *action.Event) bool {
+	if strings.TrimSpace(e.Content) != "" {
+		return true
+	}
+	if e.Usage == nil {
+		return false
+	}
+	e.Type, e.Content = action.UsageOnly, ""
+	return true
 }

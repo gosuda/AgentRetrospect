@@ -56,6 +56,26 @@ func TestOpenCodeSessionExport(t *testing.T) {
 	}
 }
 
+func TestOpenCodeFlatVisibilityAndRoleDiagnostics(t *testing.T) {
+	const input = `{"info":{"id":"s"},"messages":[
+{"type":"user","id":"u","time":{"created":1},"text":"request"},
+{"type":"synthetic","id":"s","time":{"created":2},"text":"private"},
+{"type":"user","role":"assistant","id":"wrong","time":{"created":3},"text":"private"},
+{"type":"user","id":"hidden","time":{"created":4},"text":"private","content":[{"type":"text","ignored":true,"text":"private"}]},
+{"type":"assistant","id":"a","time":{"created":5,"completed":6},"content":[{"type":"text","text":"answer"}]}]}`
+	var got []action.Event
+	d, err := Inspect("opencode", "auto", strings.NewReader(input), func(e action.Event) error {
+		got = append(got, e)
+		return nil
+	})
+	if err != nil || d.Unknown != 1 || d.Ignored != 2 || len(got) != 2 {
+		t.Fatal(d, got, err)
+	}
+	if got[0].Content != "request" || got[1].Type != action.Assistant || got[1].Turn != "u" || got[1].Content != "answer" {
+		t.Fatal(got)
+	}
+}
+
 func TestOpenCodeRejectsIncompleteOrMixedSnapshots(t *testing.T) {
 	const start = `{"info":{"id":"s"},"messages":[{"info":{"role":"user","id":"u","time":{"created":100}},"parts":[{"type":"text","text":"private"}]}]`
 	for _, raw := range []string{start, start + `}{}`, strings.Replace(start, `"role":"user"`, `"role":"user","sessionID":"other"`, 1) + `}`} {

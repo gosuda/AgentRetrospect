@@ -135,29 +135,16 @@ func parseWatchList(line string) ([]string, error) {
 		if !strings.HasPrefix(s, `"`) {
 			return nil, errors.New("watch items must be double-quoted strings")
 		}
-		end := 1
-		escaped := false
-		for end < len(s) {
-			ch := s[end]
-			end++
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				break
-			}
+		quoted, err := strconv.QuotedPrefix(s)
+		if err != nil {
+			return nil, errors.New("invalid quoted watch query")
 		}
-		val, err := strconv.Unquote(s[:end])
+		val, err := strconv.Unquote(quoted)
 		if err != nil || strings.TrimSpace(val) == "" {
 			return nil, errors.New("invalid quoted watch query")
 		}
 		out = append(out, val)
-		s = strings.TrimSpace(s[end:])
+		s = strings.TrimSpace(s[len(quoted):])
 		if strings.HasPrefix(s, ",") {
 			s = strings.TrimSpace(s[1:])
 			if s == "" {
@@ -211,29 +198,16 @@ func parseEvidence(line string) (Evidence, error) {
 		s = s[eq+1:]
 		var val string
 		if strings.HasPrefix(s, `"`) {
-			end := 1
-			escaped := false
-			for end < len(s) {
-				ch := s[end]
-				end++
-				if escaped {
-					escaped = false
-					continue
-				}
-				if ch == '\\' {
-					escaped = true
-					continue
-				}
-				if ch == '"' {
-					break
-				}
+			quoted, err := strconv.QuotedPrefix(s)
+			if err != nil {
+				return Evidence{}, errors.New("invalid quoted evidence value")
 			}
-			unq, err := strconv.Unquote(s[:end])
+			unq, err := strconv.Unquote(quoted)
 			if err != nil {
 				return Evidence{}, errors.New("invalid quoted evidence value")
 			}
 			val = unq
-			s = strings.TrimLeft(s[end:], " ")
+			s = strings.TrimLeft(s[len(quoted):], " ")
 		} else {
 			sp := strings.IndexByte(s, ' ')
 			if sp < 0 {
@@ -321,15 +295,8 @@ func parseTopicMarkdown(content, expectedUser, expectedScope, expectedTopic stri
 		if cur.Rule == "" || cur.Rejected == "" || cur.Trigger == "" || cur.AppliedAt == "" || len(cur.Evidence) == 0 {
 			return fmt.Errorf("card %q missing required fields", cur.ID)
 		}
-		if len(cur.Evidence)+len(cur.Counterexamples) > 50 {
-			return fmt.Errorf("card %q exceeds 50 total citations", cur.ID)
-		}
-		for _, ce := range cur.Counterexamples {
-			for _, ev := range cur.Evidence {
-				if ev.sameCitation(ce) {
-					return fmt.Errorf("card %q cites same message in Evidence and Counterexamples", cur.ID)
-				}
-			}
+		if err := cur.validateReferences(); err != nil {
+			return fmt.Errorf("card %q: %w", cur.ID, err)
 		}
 		if _, err := time.Parse(time.RFC3339Nano, cur.AppliedAt); err != nil {
 			return fmt.Errorf("card %q has invalid Applied-At %q", cur.ID, cur.AppliedAt)

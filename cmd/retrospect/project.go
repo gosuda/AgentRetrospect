@@ -200,24 +200,44 @@ func nearestProjectRootInMonorepo(top, target string) string {
 	return insight.MonorepoPrefix(normRel)
 }
 
-// resolveCanonicalProject maps a workspace path or raw project ID to a machine-independent
-// project identifier using registered workspaces, Git remote/worktree metadata, and gosuda/0 domain prefixes.
-func resolveCanonicalProject(ctx context.Context, db store.Store, raw string) string {
+// Each operation uses one workspace snapshot and inspects each distinct checkout once.
+type projectResolver struct {
+	workspaces []store.Workspace
+	cache      map[string]string
+}
+
+func newProjectResolver(db store.Store) (projectResolver, error) {
+	entries, err := db.Workspaces()
+	if err != nil {
+		return projectResolver{}, err
+	}
+	return projectResolver{workspaces: entries, cache: make(map[string]string)}, nil
+}
+
+func (r projectResolver) resolve(ctx context.Context, raw string) string {
+	if id, ok := r.cache[raw]; ok {
+		return id
+	}
+	id := resolveCanonicalProject(ctx, r.workspaces, raw)
+	r.cache[raw] = id
+	return id
+}
+
+func resolveCanonicalProject(ctx context.Context, entries []store.Workspace, raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if entries, err := db.Workspaces(); err == nil {
-		cleanRaw := filepath.Clean(s)
-		for _, w := range entries {
-			if strings.EqualFold(filepath.Clean(w.Path), cleanRaw) || w.Project == s {
-				if !insight.IsLocalPath(w.Project) && w.Project != "" {
-					return insight.CanonicalProject(w.Project)
-				}
-				if w.Remote != "" {
-					return insight.CanonicalProject(w.Remote)
-				}
-			}
+	cleanRaw := filepath.Clean(s)
+	for _, w := range entries {
+		if !strings.EqualFold(filepath.Clean(w.Path), cleanRaw) && w.Project != s {
+			continue
+		}
+		if !insight.IsLocalPath(w.Project) && w.Project != "" {
+			return insight.CanonicalProject(w.Project)
+		}
+		if w.Remote != "" {
+			return insight.CanonicalProject(w.Remote)
 		}
 	}
 	if info, err := os.Stat(s); err == nil && info.IsDir() {
@@ -262,7 +282,11 @@ func projectIdentity(ctx context.Context, db store.Store, args []string, in io.R
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			remote = remoteIdentity(ctx, abs)
 		}
-		canon := resolveCanonicalProject(ctx, db, abs)
+		entries, err := db.Workspaces()
+		if err != nil {
+			return err
+		}
+		canon := resolveCanonicalProject(ctx, entries, abs)
 		return json.NewEncoder(out).Encode(struct {
 			Path        string `json:"path"`
 			ProjectID   string `json:"project_id"`

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -110,6 +111,29 @@ func TestScanTermsAndScanSessionIntegrity(t *testing.T) {
 	}
 	if err := s.ScanSession("", "demo", "target", time.Time{}, time.Time{}, func(action.Event) error { return nil }); err == nil {
 		t.Fatal("accepted empty project in ScanSession")
+	}
+}
+
+func TestSessionWindowDistinguishesMissingFromEmpty(t *testing.T) {
+	s, items := searchFixture(t, 3)
+	items[0].ID, items[1].ID = "z", "a"
+	items[1].Time = items[0].Time
+	if _, err := s.Import("demo", "", items); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	visit := func(e action.Event) error {
+		ids = append(ids, e.ID)
+		return nil
+	}
+	if err := s.ScanSession("app", "demo", "chat", items[2].Time.Add(time.Second), time.Time{}, visit); err != nil || len(ids) != 0 {
+		t.Fatalf("existing session outside window: %v %v", ids, err)
+	}
+	if err := s.ScanSession("app", "demo", "chat", items[0].Time, items[2].Time, visit); err != nil || !slices.Equal(ids, []string{"z", "a"}) {
+		t.Fatalf("wrong boundary or tie order: %v %v", ids, err)
+	}
+	if _, err := s.SessionEvents("app", "demo", "chat", "missing"); !errors.Is(err, ErrNoEvents) {
+		t.Fatalf("missing turn: %v", err)
 	}
 }
 

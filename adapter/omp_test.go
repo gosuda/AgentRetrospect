@@ -29,3 +29,20 @@ func TestOMPBranchAncestryAndVisibility(t *testing.T) {
 		t.Fatalf("unexpected assistant: %+v", a)
 	}
 }
+
+func TestOMPHiddenBlocksPreserveUsageAndRawText(t *testing.T) {
+	const input = `{"type":"session","id":"s"}
+{"type":"message","id":"u","message":{"role":"user","content":[{"type":"text","synthetic":true,"text":"private"},{"type":"text","text":"  keep  "},{"type":"text","ignored":true,"text":"private"},{"type":"text","text":"spacing"}]}}
+{"type":"message","id":"a","message":{"role":"assistant","content":[{"type":"text","ignored":true,"text":"private"}],"usage":{"totalTokens":7}}}`
+	var got []action.Event
+	err := OMP(strings.NewReader(input), func(e action.Event) error {
+		got = append(got, e)
+		return nil
+	})
+	if err != nil || len(got) != 2 || got[0].Type != action.User || got[0].Content != "  keep  \nspacing" {
+		t.Fatal(got, err)
+	}
+	if a := got[1]; a.Type != action.UsageOnly || a.Content != "" || a.Turn != "u" || a.Usage == nil || a.Usage.Tokens != 7 {
+		t.Fatal(a)
+	}
+}

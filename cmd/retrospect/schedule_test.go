@@ -18,7 +18,7 @@ func TestScheduleIdentityAndRemoval(t *testing.T) {
 		t.Fatal("schedule identity must survive path cleaning and isolate homes")
 	}
 	path := filepath.Join(dir, "user units", id+".service")
-	if err := writeScheduleFile(path, systemdService("/opt/bin/app", first, "/bin")); err != nil {
+	if err := writePrivateFile(path, []byte(systemdService("/opt/bin/app", first, "/bin"))); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

@@ -86,7 +86,6 @@ type modelUsage struct {
 
 type turn struct {
 	first               time.Time
-	replied             bool
 	hasReplyModel       bool
 	defaultModel        string
 	activeModel         string
@@ -98,11 +97,10 @@ type turn struct {
 }
 
 func (t *turn) observe(e Event) error {
-	if t.first.IsZero() || (!t.replied && e.Type == Assistant) {
+	if t.first.IsZero() || (t.replies == 0 && e.Type == Assistant) {
 		t.first = e.Time
 	}
 	if e.Type == Assistant {
-		t.replied = true
 		t.replies++
 	}
 	if e.Model != "" {
@@ -114,17 +112,13 @@ func (t *turn) observe(e Event) error {
 		}
 		t.activeModel = e.Model
 	}
-	modelKey := e.Model
-	if modelKey == "" {
-		modelKey = t.activeModel
-	}
 	if t.byModel == nil {
 		t.byModel = map[string]*modelUsage{}
 	}
-	mu := t.byModel[modelKey]
+	mu := t.byModel[t.activeModel]
 	if mu == nil {
 		mu = &modelUsage{}
-		t.byModel[modelKey] = mu
+		t.byModel[t.activeModel] = mu
 	}
 	if e.Type == Assistant {
 		mu.replies++
@@ -153,46 +147,34 @@ func (t *turn) observe(e Event) error {
 	return recordTurnTokens(modelBucket, e.Usage.Tokens)
 }
 
-func (t *turn) resolvedModels() (map[string]*modelUsage, error) {
+// After the stream ends, fold pre-model usage into the first reply model once.
+// Both report windows then consume the same read-only turn.
+func (t *turn) resolveModel() error {
+	pending := t.byModel[""]
+	if pending == nil {
+		return nil
+	}
+	delete(t.byModel, "")
 	fallback := t.defaultModel
 	if fallback == "" {
 		fallback = "unknown"
 	}
-	out := make(map[string]*modelUsage, len(t.byModel))
-	for k, mu := range t.byModel {
-		if k != "" {
-			cp := *mu
-			if mu.measured != nil {
-				m := *mu.measured
-				cp.measured = &m
-			}
-			if mu.estimated != nil {
-				e := *mu.estimated
-				cp.estimated = &e
-			}
-			out[k] = &cp
+	dst := t.byModel[fallback]
+	if dst == nil {
+		t.byModel[fallback] = pending
+		return nil
+	}
+	dst.replies += pending.replies
+	dst.usageRecords += pending.usageRecords
+	if pending.measured != nil {
+		if err := recordTurnTokens(&dst.measured, pending.measured.Tokens); err != nil {
+			return err
 		}
 	}
-	if pending := t.byModel[""]; pending != nil {
-		dst := out[fallback]
-		if dst == nil {
-			dst = &modelUsage{}
-			out[fallback] = dst
-		}
-		dst.replies += pending.replies
-		dst.usageRecords += pending.usageRecords
-		if pending.measured != nil {
-			if err := recordTurnTokens(&dst.measured, pending.measured.Tokens); err != nil {
-				return nil, err
-			}
-		}
-		if pending.estimated != nil {
-			if err := recordTurnTokens(&dst.estimated, pending.estimated.Tokens); err != nil {
-				return nil, err
-			}
-		}
+	if pending.estimated != nil {
+		return recordTurnTokens(&dst.estimated, pending.estimated.Tokens)
 	}
-	return out, nil
+	return nil
 }
 
 func recordTurnTokens(dst **Tokens, n int64) error {
@@ -260,54 +242,36 @@ func addOrigin(dst *map[string]int, origin string, n int) {
 	(*dst)[origin] += n
 }
 
-type windowState struct {
-	sessions       map[session]bool
-	sourceSessions map[string]map[string]bool
-}
+type sessions map[session]bool
 
-func newWindowState() *windowState {
-	return &windowState{
-		sessions:       map[session]bool{},
-		sourceSessions: map[string]map[string]bool{},
-	}
-}
-
-func (w *window) recordSession(s session, state *windowState) SourceSummary {
-	state.sessions[s] = true
-	w.Sessions = len(state.sessions)
-	if state.sourceSessions[s.source] == nil {
-		state.sourceSessions[s.source] = map[string]bool{}
-	}
-	state.sourceSessions[s.source][s.id] = true
+func (w *window) recordSession(s session, seen sessions) SourceSummary {
 	if w.Sources == nil {
 		w.Sources = map[string]SourceSummary{}
 	}
 	summary := w.Sources[s.source]
-	summary.Sessions = len(state.sourceSessions[s.source])
-	w.Sources[s.source] = summary
+	if !seen[s] {
+		seen[s] = true
+		w.Sessions++
+		summary.Sessions++
+	}
 	return summary
 }
 
 // Attribute every assistant turn (replies, usage records, session presence,
 // time origins, and resolved model buckets) atomically to t.first's window.
-func (r *Report) countUsage(turns map[turnID]*turn, currentState, compareState *windowState) error {
+func (r *Report) countUsage(turns map[turnID]*turn, current, comparison sessions) error {
 	targets := []struct {
 		w     *window
-		state *windowState
-	}{{&r.Current, currentState}, {r.Comparison, compareState}}
+		state sessions
+	}{{&r.Current, current}, {r.Comparison, comparison}}
 	for id, t := range turns {
-		var models map[string]*modelUsage
+		if err := t.resolveModel(); err != nil {
+			return err
+		}
 		for _, target := range targets {
 			w := target.w
 			if !w.contains(t.first) {
 				continue
-			}
-			if models == nil {
-				var err error
-				models, err = t.resolvedModels()
-				if err != nil {
-					return err
-				}
 			}
 			summary := w.recordSession(id.session, target.state)
 			w.Replies += t.replies
@@ -324,7 +288,7 @@ func (r *Report) countUsage(turns map[turnID]*turn, currentState, compareState *
 			if err := addTurnUsage(&summary.Usage, t); err != nil {
 				return err
 			}
-			for model, mu := range models {
+			for model, mu := range t.byModel {
 				if err := addModelUsage(&w.Models, model, mu); err != nil {
 					return err
 				}
@@ -370,12 +334,13 @@ func AnalyzeStream(scan func(func(Event) error) error, opts ReportOptions) (Repo
 		Current: window{From: opts.From.UTC(), Until: opts.Until.UTC()},
 		Note:    "A turn may have both measured and estimated increments; unknown means no usage was recorded.",
 	}
+	current := make(sessions)
+	var comparison sessions
 	if !opts.CompareFrom.IsZero() {
 		r.Comparison = &window{From: opts.CompareFrom.UTC(), Until: opts.CompareUntil.UTC()}
+		comparison = make(sessions)
 	}
 	turns := make(map[turnID]*turn)
-	current := newWindowState()
-	comparison := newWindowState()
 	err := scan(func(event Event) error {
 		e := &event
 		if e.Project != opts.Project || opts.Source != "" && e.Source != opts.Source {
@@ -427,7 +392,7 @@ func (r Report) Write(w io.Writer, format string) error {
 	return r.markdown(w)
 }
 
-func (w *window) countMessage(e Event, state *windowState) {
+func (w *window) countMessage(e Event, state sessions) {
 	summary := w.recordSession(session{e.Source, e.Session}, state)
 	if e.Type == User {
 		w.Requests++

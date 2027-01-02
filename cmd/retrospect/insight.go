@@ -150,36 +150,28 @@ func insightCommand(ctx context.Context, db store.Store, args []string, in io.Re
 	}
 }
 
-func buildStoreCanonicalMap(ctx context.Context, db store.Store) map[string]string {
+func buildStoreCanonicalMap(ctx context.Context, db store.Store) (map[string]string, error) {
 	st, err := db.Status()
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	out := map[string]string{}
+	resolver, err := newProjectResolver(db)
+	if err != nil {
+		return nil, err
+	}
 	for _, sess := range st.Sessions {
-		if sess.Project == "" || insight.IsScratchProject(sess.Project) {
-			continue
-		}
-		if _, seen := out[sess.Project]; !seen {
-			out[sess.Project] = resolveCanonicalProject(ctx, db, sess.Project)
+		if sess.Project != "" && !insight.IsScratchProject(sess.Project) {
+			resolver.resolve(ctx, sess.Project)
 		}
 	}
-	return out
+	return resolver.cache, nil
 }
 
-func canonicalizeEvidenceProjects(ctx context.Context, db store.Store, refs []insight.Evidence) {
-	cache := map[string]string{}
+func (r projectResolver) canonicalizeEvidence(ctx context.Context, refs []insight.Evidence) {
 	for i := range refs {
-		raw := refs[i].Project
-		if raw == "" {
-			continue
+		if refs[i].Project != "" {
+			refs[i].Project = r.resolve(ctx, refs[i].Project)
 		}
-		cp, ok := cache[raw]
-		if !ok {
-			cp = resolveCanonicalProject(ctx, db, raw)
-			cache[raw] = cp
-		}
-		refs[i].Project = cp
 	}
 }
 
@@ -363,6 +355,10 @@ func insightUpsertCmd(ctx context.Context, db store.Store, args []string, in io.
 	} else if *allowExternal {
 		return errors.New("foreign evidence requires --stage and review before activation")
 	}
+	resolver, err := newProjectResolver(db)
+	if err != nil {
+		return err
+	}
 	for i := range batch.Items {
 		if !*allowExternal {
 			verifiedEv, verifiedCounter, err := verifyCardCitations(db, *projectFlag, policy, batch.Items[i].Evidence, batch.Items[i].Counterexamples)
@@ -383,8 +379,8 @@ func insightUpsertCmd(ctx context.Context, db store.Store, args []string, in io.
 				}
 			}
 		}
-		canonicalizeEvidenceProjects(ctx, db, batch.Items[i].Evidence)
-		canonicalizeEvidenceProjects(ctx, db, batch.Items[i].Counterexamples)
+		resolver.canonicalizeEvidence(ctx, batch.Items[i].Evidence)
+		resolver.canonicalizeEvidence(ctx, batch.Items[i].Counterexamples)
 	}
 
 	res, err := v.Upsert(user, batch.Items, insight.UpsertOptions{
@@ -563,7 +559,11 @@ func insightCheckCmd(ctx context.Context, db store.Store, args []string, out, di
 	if len(uList) == 0 {
 		return requireUser("", "retrospect insight check --user gosunuts --project app")
 	}
-	items, err := v.CheckRecurrence(db, splitCSV(projects), uList, buildStoreCanonicalMap(ctx, db))
+	canonical, err := buildStoreCanonicalMap(ctx, db)
+	if err != nil {
+		return err
+	}
+	items, err := v.CheckRecurrence(db, splitCSV(projects), uList, canonical)
 	if err != nil {
 		return err
 	}
@@ -685,6 +685,10 @@ func insightTelemetryCmd(ctx context.Context, db store.Store, args []string, out
 	if err := requireUser(user, "retrospect insight telemetry --user gosunuts"); err != nil {
 		return err
 	}
+	canonical, err := buildStoreCanonicalMap(ctx, db)
+	if err != nil {
+		return err
+	}
 	snap, err := insight.CollectTelemetry(db, v, insight.TelemetryOptions{
 		User:         user,
 		SnapshotID:   *snapshotFlag,
@@ -692,7 +696,7 @@ func insightTelemetryCmd(ctx context.Context, db store.Store, args []string, out
 		Projects:     splitCSV(projects),
 		From:         fromTime,
 		Until:        untilTime,
-		CanonicalMap: buildStoreCanonicalMap(ctx, db),
+		CanonicalMap: canonical,
 	})
 	if err != nil {
 		return err
@@ -891,8 +895,12 @@ func insightTools(s *mcp.Server, db store.Store, project, defaultUser string, v 
 		if err != nil {
 			return nil, err
 		}
-		canonicalizeEvidenceProjects(context.Background(), db, verifiedEv)
-		canonicalizeEvidenceProjects(context.Background(), db, verifiedCounter)
+		resolver, err := newProjectResolver(db)
+		if err != nil {
+			return nil, err
+		}
+		resolver.canonicalizeEvidence(context.Background(), verifiedEv)
+		resolver.canonicalizeEvidence(context.Background(), verifiedCounter)
 		card := insight.Card{
 			User:            defaultUser,
 			Scope:           in.Scope,

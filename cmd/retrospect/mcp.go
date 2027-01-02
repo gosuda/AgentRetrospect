@@ -19,19 +19,16 @@ type period struct {
 }
 
 func parseTimeBound(s string) (time.Time, error) {
-	if t, err := time.Parse(time.DateOnly, s); err == nil {
-		t = t.UTC()
-		if !t.IsZero() && t.Year() >= 1 && t.Year() <= 9999 {
-			return t, nil
-		}
+	layout := time.RFC3339Nano
+	if len(s) == len(time.DateOnly) {
+		layout = time.DateOnly
 	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		t = t.UTC()
-		if !t.IsZero() && t.Year() >= 1 && t.Year() <= 9999 {
-			return t, nil
-		}
+	t, err := time.Parse(layout, s)
+	t = t.UTC()
+	if err != nil || t.IsZero() || t.Year() < 1 || t.Year() > 9999 {
+		return time.Time{}, errors.New("use YYYY-MM-DD or RFC 3339 timestamps")
 	}
-	return time.Time{}, errors.New("use YYYY-MM-DD or RFC 3339 timestamps")
+	return t, nil
 }
 
 func (p period) options(project string) (action.ReportOptions, error) {
